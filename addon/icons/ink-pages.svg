@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="Ink Pages">
+  <rect x="2" y="2" width="92" height="92" rx="21" fill="#18594e"/>
+  <path d="M19 22 Q32 18 46 24 V75 Q32 69 19 73Z" fill="#fff8df"/>
+  <path d="M50 24 Q63 18 77 22 V73 Q63 69 50 75Z" fill="#d9ebde"/>
+  <g fill="none" stroke="#81a99a" stroke-width="2" stroke-linecap="round">
+    <path d="M25 34 Q31 32 39 35M25 42 Q31 40 39 43M25 50 Q30 48 35 50"/>
+  </g>
+  <path d="M37 65 C44 64 45 52 52 48 S60 44 58 50 L55 57 C58 55 64 44 69 41 C72 40 72 44 70 48 C75 44 77 39 82 38 C78 43 75 49 69 52 C64 54 66 49 67 46 C60 53 55 65 50 63 C47 61 52 54 53 51 C46 56 43 65 37 65Z" fill="#c47032"/>
+</svg>

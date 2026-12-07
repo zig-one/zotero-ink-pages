@@ -1,0 +1,438 @@
+/* Zotero 10 exposes reader toolbar events publicly. Page statistics and the
+ * reader's browser element are version-specific and are accessed here only. */
+var InkReader = class {
+  constructor({rootURI, selectPage, getPages, getInkBounds, startPairing, stopPairing, bindEditor, log}) {
+    Object.assign(this, {rootURI, selectPage, getPages, getInkBounds, startPairing, stopPairing, bindEditor, log});
+    this.shown = false;
+    this.lockedPages = new WeakMap();
+    this.pairing = null;
+    this.pairPending = false;
+    this.previousContext = undefined;
+    this.preferredWidth = Number(Zotero.Prefs.get("paperink.paneWidth")) || 420;
+    this.timers = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs");
+    this.onToolbar = ({reader, doc, append}) => {
+      if (reader.type !== "pdf") return;
+      doc.querySelector(".ink-reader-fallback")?.remove();
+      append(this.toolbarButton(reader, doc));
+    };
+  }
+
+  start() {
+    this.running = true;
+    Zotero.Reader.registerEventListener("renderToolbar", this.onToolbar);
+    this.observer = Zotero.Notifier.registerObserver({
+      notify: (event) => {
+        if (event === "select" || event === "close") this.refresh();
+      }
+    }, ["tab"], "ink-reader");
+    // Zotero 10 has no public page-change event. Read the active view only.
+    this.interval = this.timers.setInterval(() => this.refresh(), 220);
+    this.refresh();
+  }
+
+  stop() {
+    if (!this.running) return;
+    this.running = false;
+    this.timers.clearInterval(this.interval);
+    this.unwatchScroll?.();
+    Zotero.Reader.unregisterEventListener("renderToolbar", this.onToolbar);
+    Zotero.Notifier.unregisterObserver(this.observer);
+    this.removePane();
+    for (const reader of Zotero.Reader._readers) {
+      reader._iframeWindow?.document.querySelectorAll(".ink-reader-toggle").forEach(node => node.remove());
+    }
+  }
+
+  activeReader() {
+    const win = Services.wm.getMostRecentWindow(null);
+    if (win?.reader?._iframe?.isConnected && !win.reader.tabID) return win.reader;
+    const main = win?.Zotero_Tabs ? win : Zotero.getMainWindow();
+    return main ? Zotero.Reader.getByTabID(main.Zotero_Tabs?.selectedID) : null;
+  }
+
+  toolbarButton(reader, doc) {
+    const button = doc.createElement("button");
+    button.className = "toolbar-button ink-reader-toggle";
+    button.title = "手写笔记";
+    button.setAttribute("aria-label", "手写笔记");
+    button.setAttribute("aria-pressed", String(this.shown));
+    const svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "20");
+    svg.setAttribute("height", "20");
+    const shape = doc.createElementNS(svg.namespaceURI, "path");
+    shape.setAttribute("d", "M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-6 M10 14l1-4 8-8 3 3-8 8-4 1z M17 4l3 3");
+    shape.setAttribute("fill", "none");
+    shape.setAttribute("stroke", "currentColor");
+    shape.setAttribute("stroke-width", "1.7");
+    shape.setAttribute("stroke-linecap", "round");
+    shape.setAttribute("stroke-linejoin", "round");
+    svg.append(shape);
+    button.append(svg);
+    button.addEventListener("click", () => {
+      this.shown = !this.shown;
+      this.refresh(reader);
+    });
+    return button;
+  }
+
+  refresh(forReader) {
+    if (!this.running) return;
+    try {
+      let reader = forReader || this.activeReader();
+      if (reader?.type !== "pdf" || !reader._iframe?.isConnected) reader = null;
+      const doc = reader?._iframeWindow?.document;
+      if (doc) {
+        const end = doc.querySelector(".toolbar > .end");
+        let button = doc.querySelector(".ink-reader-toggle");
+        if (!button && end) {
+          // A reader already open when the plugin is enabled has rendered its toolbar.
+          button = this.toolbarButton(reader, doc);
+          button.classList.add("ink-reader-fallback");
+          end.prepend(button);
+        }
+        button?.setAttribute("aria-pressed", String(this.shown));
+      }
+      if (this.pane && (this.pane.reader !== reader || !this.shown)) this.removePane();
+      const view = this.pdfView(reader);
+      const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
+      this.watchScroll(reader, this.shown || this.pairing ? viewer?.container : null);
+      const context = this.publishContext(reader, view);
+      if (!this.pane && this.shown && reader && context) this.mount(reader);
+      if (this.pane && context) {
+        const {lock} = this.pane;
+        lock.textContent = context.locked ? "解锁第 " + context.pageLabel + " 页" : "锁定本页";
+        lock.setAttribute("aria-pressed", String(context.locked));
+      }
+      this.lastError = null;
+    } catch (error) {
+      if (this.lastError !== String(error)) this.log(error);
+      this.lastError = String(error);
+    }
+  }
+
+  pdfView(reader) {
+    const internal = reader?._internalReader;
+    return internal?._state.primary === false ? internal._secondaryView : internal?._primaryView;
+  }
+
+  watchScroll(reader, container) {
+    if (container === this.scrollContainer) return;
+    this.unwatchScroll?.();
+    this.scrollContainer = container;
+    if (!container) return;
+    const win = container.ownerDocument.defaultView;
+    let frame = null;
+    const onScroll = () => {
+      if (frame !== null || this.lockedPages.has(reader)) return;
+      frame = win.requestAnimationFrame(() => {
+        frame = null;
+        if (reader === this.activeReader()) this.publishContext(reader, this.pdfView(reader));
+      });
+    };
+    container.addEventListener("scroll", onScroll, {passive:true});
+    this.unwatchScroll = () => {
+      container.removeEventListener("scroll", onScroll);
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      this.unwatchScroll = null;
+      this.scrollContainer = null;
+    };
+  }
+
+  publishContext(reader, view) {
+    const context = reader ? this.pageContext(reader, view) : null;
+    const signature = JSON.stringify(context);
+    if (signature !== this.previousContext) {
+      this.previousContext = signature;
+      this.selectPage(context);
+    }
+    return context;
+  }
+
+  pageLayers(reader, viewer, currentIndex, view, item) {
+    if (!viewer?.container.clientHeight || !viewer.pagesCount) return [];
+    const pane = this.pane?.reader === reader ? this.pane : null;
+    const sheet = pane?.iframe.contentDocument?.getElementById("sheet");
+    // Both frames have their own toolbar and viewport. mozInnerScreenY gives
+    // their origins in the same screen CSS pixels, including nested frames.
+    const anchor = sheet?.clientHeight ? sheet : viewer.container;
+    const anchorY = anchor.ownerDocument.defaultView.mozInnerScreenY + anchor.getBoundingClientRect().top;
+    const anchorBottom = anchorY + anchor.clientHeight;
+    const paneWidth = sheet?.clientWidth || this.preferredWidth;
+    const visible = viewer._getVisiblePages().views.map(page => page.id - 1);
+    const indices = new Set();
+    // Strokes belong to their starting page. Load a neighbor on both sides so
+    // a stroke extending past a page edge keeps its tail after a page switch.
+    for (const index of [currentIndex, ...visible]) {
+      for (let i = Math.max(0, index - 1); i <= Math.min(viewer.pagesCount - 1, index + 1); i++) indices.add(i);
+    }
+    // Older notebooks may have handwriting several page heights beyond its
+    // owner. Use actual stroke bounds to include those owners when scrolling.
+    for (const bound of this.getInkBounds?.(item.libraryID, item.key) || []) {
+      if (indices.has(bound.pageIndex) || bound.pageIndex >= viewer.pagesCount) continue;
+      const pageView = viewer.getPageView(bound.pageIndex);
+      const viewport = pageView?.viewport;
+      if (bound.referenceWidthRatio > 0 && viewport?.width > 0 && bound.minY >= 0
+          && bound.maxY * bound.referenceWidthRatio / 800 <= viewport.height / viewport.width) continue;
+      const paper = pageView?.div;
+      if (!paper?.isConnected) continue;
+      const rect = paper.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      const scale = rect.width * (bound.referenceWidthRatio || paneWidth / rect.width) / 800;
+      if (bound.minY >= 0 && bound.maxY * scale <= rect.height) continue;
+      const paperY = paper.ownerDocument.defaultView.mozInnerScreenY + rect.top;
+      if (paperY + bound.maxY * scale >= anchorY && paperY + bound.minY * scale <= anchorBottom) indices.add(bound.pageIndex);
+    }
+    const layers = [];
+    for (const pageIndex of [...indices].sort((a, b) => a - b)) {
+      const page = viewer.getPageView(pageIndex)?.div;
+      if (!page?.isConnected) continue;
+      const rect = page.getBoundingClientRect();
+      if (!rect.width || !rect.height) continue;
+      const pageY = page.ownerDocument.defaultView.mozInnerScreenY + rect.top;
+      layers.push({
+        pageIndex,
+        pageLabel: String(view?._getPageLabel?.(pageIndex) || pageIndex + 1),
+        height: rect.height / rect.width,
+        scroll: {top: (anchorY - pageY) / rect.width, pageWidth: rect.width, paneWidth}
+      });
+    }
+    return layers;
+  }
+
+  pageContext(reader, view = this.pdfView(reader)) {
+    const pinned = this.lockedPages.get(reader);
+    if (pinned) return pinned;
+    const state = reader._internalReader?._state;
+    const stats = state && (state.primary === false ? state.secondaryViewStats : state.primaryViewStats);
+    const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
+    // PDF.js updates its current page during scrolling; the reader's toolbar
+    // statistics can follow a frame later at a page boundary.
+    const pageIndex = viewer?.pagesCount ? viewer.currentPageNumber - 1 : stats?.pageIndex;
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) return null;
+    const item = Zotero.Items.get(reader.itemID);
+    if (!item) return null;
+    const parent = item.parentItem;
+    const layers = this.pageLayers(reader, viewer, pageIndex, view, item);
+    const current = layers.find(layer => layer.pageIndex === pageIndex);
+    return {
+      libraryID: item.libraryID, attachmentKey: item.key,
+      pageIndex, pageLabel: String((stats?.pageIndex === pageIndex ? stats.pageLabel : view?._getPageLabel?.(pageIndex)) || pageIndex + 1),
+      title: (parent || item).getDisplayTitle() || item.getField("title") || item.key,
+      locked: false, scroll: current?.scroll || null, layers, pageCount: viewer?.pagesCount || 0
+    };
+  }
+
+  element(doc, tag, text) {
+    const el = doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
+    if (text) el.textContent = text;
+    return el;
+  }
+
+  control(doc, label, handler) {
+    const button = this.element(doc, "button", label);
+    button.type = "button";
+    button.addEventListener("click", handler);
+    return button;
+  }
+
+  mount(reader) {
+    const browser = reader._iframe;
+    const host = browser.parentElement;
+    const doc = browser.ownerDocument;
+    const sheet = this.element(doc, "link");
+    sheet.rel = "stylesheet";
+    sheet.href = this.rootURI + "reader.css";
+    doc.documentElement.append(sheet);
+
+    const splitter = this.element(doc, "div");
+    splitter.className = "ink-reader-splitter";
+    splitter.setAttribute("role", "separator");
+    splitter.setAttribute("aria-orientation", "vertical");
+    splitter.setAttribute("aria-label", "调整手写区宽度");
+    splitter.tabIndex = 0;
+    const panel = this.element(doc, "section");
+    panel.className = "ink-reader-panel";
+    panel.setAttribute("aria-label", "手写笔记");
+    const bar = this.element(doc, "div");
+    bar.className = "ink-reader-controls";
+    const pages = this.control(doc, "手写页", () => this.showPages());
+    const lock = this.control(doc, "锁定本页", () => {
+      const context = this.pageContext(reader);
+      if (!context) return;
+      if (context.locked) this.lockedPages.delete(reader);
+      else this.lockedPages.set(reader, {...context, locked: true});
+      this.refresh(reader);
+    });
+    const pair = this.control(doc, "连接平板", () => this.showPairing());
+    const close = this.control(doc, "×", () => {
+      this.shown = false;
+      this.refresh(reader);
+    });
+    close.title = "折叠手写区";
+    close.setAttribute("aria-label", close.title);
+    bar.append(pages, lock, pair, close);
+    const drawer = this.element(doc, "div");
+    drawer.className = "ink-reader-drawer";
+    drawer.hidden = true;
+    const iframe = this.element(doc, "iframe");
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.title = "手写画布";
+    panel.append(bar, drawer, iframe);
+    // Insert siblings. Moving Zotero's browser node would reload the open PDF.
+    const style = host.style;
+    const original = ["display", "flex-direction", "min-width"].map(key =>
+      [key, style.getPropertyValue(key), style.getPropertyPriority(key)]);
+    style.setProperty("display", "flex");
+    style.setProperty("flex-direction", "row");
+    style.setProperty("min-width", "0");
+    browser.classList.add("ink-reader-pdf");
+    browser.after(splitter, panel);
+    this.pane = {reader, host, original, panel, sheet, splitter, lock, pages, pair, drawer, iframe, browser};
+    this.resize(this.preferredWidth);
+    this.installResize(splitter);
+    if (this.pairing) pair.textContent = "平板连接";
+    this.pane.unbind = this.bindEditor(iframe);
+    iframe.src = this.rootURI + "web/index.html#desktop";
+  }
+
+  resize(width) {
+    const {host, panel, splitter} = this.pane;
+    const total = host.clientWidth || 800;
+    const min = Math.min(245, Math.round(total * 0.45));
+    const max = Math.max(min, total - Math.min(230, Math.round(total * 0.4)));
+    const actual = Math.max(min, Math.min(max, width));
+    panel.style.width = actual + "px";
+    splitter.setAttribute("aria-valuenow", String(actual));
+    return actual;
+  }
+
+  installResize(splitter) {
+    let drag = null;
+    const save = width => {
+      this.preferredWidth = Math.round(width);
+      Zotero.Prefs.set("paperink.paneWidth", this.preferredWidth);
+    };
+    splitter.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      drag = {x: event.clientX, width: this.pane.panel.clientWidth};
+      splitter.setPointerCapture(event.pointerId);
+    });
+    splitter.addEventListener("pointermove", event => {
+      if (drag) this.resize(drag.width + drag.x - event.clientX);
+    });
+    splitter.addEventListener("lostpointercapture", () => {
+      if (drag && this.pane) save(this.pane.panel.clientWidth);
+      drag = null;
+    });
+    splitter.addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      save(this.resize(this.pane.panel.clientWidth + (event.key === "ArrowLeft" ? 24 : -24)));
+    });
+  }
+
+  removePane() {
+    const pane = this.pane;
+    if (!pane) return;
+    this.pane = null;
+    pane.unbind?.();
+    pane.panel.remove();
+    pane.splitter.remove();
+    pane.browser.classList.remove("ink-reader-pdf");
+    for (const [key, value, priority] of pane.original) pane.host.style.setProperty(key, value, priority);
+    pane.sheet.remove();
+  }
+
+  toggleDrawer(kind) {
+    const pane = this.pane;
+    if (!pane) return null;
+    const drawer = pane.drawer;
+    drawer.replaceChildren();
+    const hide = !drawer.hidden && pane.drawerKind === kind;
+    pane.drawerKind = hide ? null : kind;
+    drawer.hidden = hide;
+    return hide ? null : pane;
+  }
+
+  async showPages() {
+    const pane = this.toggleDrawer("pages");
+    if (!pane) return;
+    const {reader, drawer} = pane;
+    const context = this.pageContext(reader);
+    if (!context) return;
+    drawer.textContent = "正在读取手写页…";
+    try {
+      const pages = await this.getPages(context.libraryID, context.attachmentKey);
+      if (this.pane !== pane || pane.drawerKind !== "pages") return;
+      drawer.replaceChildren();
+      if (!pages.length) drawer.textContent = "这篇 PDF 还没有手写页。";
+      for (const {pageIndex, pageLabel} of pages) {
+        drawer.append(this.control(drawer.ownerDocument, "第 " + (pageLabel || pageIndex + 1) + " 页", async () => {
+          try {
+            this.lockedPages.delete(reader);
+            await reader.navigate({pageIndex});
+            drawer.hidden = true;
+            this.refresh(reader);
+          } catch (error) { drawer.textContent = "无法跳转页码：" + error; }
+        }));
+      }
+    } catch (error) { drawer.textContent = "读取手写页失败：" + error; }
+  }
+
+  async showPairing() {
+    if (this.pairPending) return;
+    const pane = this.toggleDrawer("pair");
+    if (!pane) return;
+    const {drawer, pair} = pane;
+    const doc = drawer.ownerDocument;
+    drawer.textContent = "正在开启局域网连接…";
+    try {
+      if (!this.pairing) {
+        this.pairPending = true;
+        this.pairing = await this.startPairing();
+      }
+      if (this.pane !== pane || pane.drawerKind !== "pair") return;
+      pair.textContent = "平板连接";
+      const guidance = this.element(doc, "p", "平板连接同一局域网后，扫码或输入链接。");
+      const qr = this.element(doc, "img");
+      qr.src = this.pairing.qr;
+      qr.alt = "平板配对二维码";
+      const address = this.element(doc, "input");
+      address.type = "text";
+      address.readOnly = true;
+      address.value = this.pairing.url;
+      address.setAttribute("aria-label", "平板连接地址");
+      address.addEventListener("focus", () => address.select());
+      const networks = this.pairing.networks || [];
+      const network = this.element(doc, "select");
+      network.setAttribute("aria-label", "平板连接网络");
+      for (const entry of networks) {
+        network.append(this.element(doc, "option", entry.label));
+      }
+      network.addEventListener("change", () => {
+        const entry = networks[network.selectedIndex];
+        qr.src = entry.qr;
+        address.value = entry.url;
+      });
+      const copy = this.control(doc, "复制链接", () => {
+        Cc["@mozilla.org/widget/clipboardhelper;1"].getService(Ci.nsIClipboardHelper).copyString(address.value);
+        copy.textContent = "已复制";
+      });
+      const disconnect = this.control(doc, "关闭连接", async () => {
+        disconnect.disabled = true;
+        try {
+          await this.stopPairing();
+          this.pairing = null;
+          drawer.hidden = true;
+          pair.textContent = "连接平板";
+        } catch (error) { drawer.textContent = "关闭连接失败：" + error; }
+      });
+      drawer.replaceChildren(guidance, ...(networks.length > 1 ? [network] : []), qr, address, copy, disconnect);
+    } catch (error) {
+      drawer.textContent = "无法开启平板连接：" + error;
+      this.log(error);
+    } finally { this.pairPending = false; }
+  }
+};

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#faf9f5">
+  <title>手写笔记 · Zotero</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="transport.js" defer></script>
+  <script src="pdf.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <defs>
+      <symbol id="i-page" viewBox="0 0 24 24"><path d="M6 3.5h8l4 4v13H6zM14 3.5V8h4M9 12h6M9 16h4"/></symbol>
+      <symbol id="i-pen" viewBox="0 0 24 24"><path d="m4 20 1.5-6L16.7 2.8a1.5 1.5 0 0 1 2.1 0l2.4 2.4a1.5 1.5 0 0 1 0 2.1L10 18.5 4 20ZM14.5 5l4.5 4.5M5.5 14l4.5 4.5"/></symbol>
+      <symbol id="i-erase" viewBox="0 0 24 24"><path d="m4 13 8.8-9a2 2 0 0 1 2.8 0l4.4 4.4a2 2 0 0 1 0 2.8L11 20H8l-4-4a2 2 0 0 1 0-3ZM8.5 8.8l7 7M10.5 20H21"/></symbol>
+      <symbol id="i-pan" viewBox="0 0 24 24"><path d="M8 13.5V6a1.5 1.5 0 0 1 3 0v5-7a1.5 1.5 0 0 1 3 0v7-6a1.5 1.5 0 0 1 3 0v6-4a1.5 1.5 0 0 1 3 0v6c0 5-2 8-6 8h-1c-2.5 0-3.8-.8-5.2-2.5L3.8 14a1.6 1.6 0 0 1 2.3-2.2L8 13.5Z"/></symbol>
+      <symbol id="i-style" viewBox="0 0 24 24"><path d="M4 6h16M4 12h13M4 18h10" stroke-linecap="round"/><path d="M4 12h13" stroke-width="3"/><path d="M4 18h10" stroke-width="4.5"/></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="m8.5 5-5 5 5 5M4 10h9.5a6 6 0 0 1 6 6v2"/></symbol>
+      <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15.5 5 5 5-5 5m4.5-5h-9.5a6 6 0 0 0-6 6v2"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    </defs>
+  </svg>
+  <header class="document">
+    <span class="doc-icon" aria-hidden="true"><svg><use href="#i-page"></use></svg></span>
+    <div class="doc-copy">
+      <h1 id="title">手写笔记</h1>
+      <div class="meta"><span id="page-label">等待打开 PDF</span><span id="lock-label" hidden>已锁定</span></div>
+    </div>
+    <button id="pdf-toggle" type="button" aria-controls="pdf-pane" aria-expanded="true" hidden>收起 PDF</button>
+  </header>
+  <div id="workspace">
+  <section id="pdf-pane" aria-label="原文 PDF" hidden>
+    <div id="pdf-scroll" tabindex="0" aria-label="PDF 页面">
+      <img id="pdf-before" alt="" hidden>
+      <img id="pdf-current" alt="当前 PDF 页面" hidden>
+      <img id="pdf-after" alt="" hidden>
+      <div id="pdf-message" role="status">等待电脑打开 PDF</div>
+    </div>
+    <nav class="pdf-controls" aria-label="PDF 导航">
+      <button type="button" id="pdf-prev" aria-label="上一页">‹</button>
+      <span id="pdf-number"></span>
+      <button type="button" id="pdf-next" aria-label="下一页">›</button>
+      <span id="pdf-independent" hidden>画布仍跟随电脑</span>
+      <button type="button" id="pdf-follow" aria-pressed="true">跟随电脑</button>
+    </nav>
+  </section>
+  <main id="sheet" aria-label="手写画布" tabindex="0" data-tool="pen">
+    <canvas id="ink" aria-hidden="true"></canvas>
+    <canvas id="input" aria-label="在此写画。双指可以平移或缩放。"></canvas>
+    <div id="notice" hidden role="alert"><span></span><button type="button" id="retry" hidden>重试保存</button></div>
+    <div class="tools" role="toolbar" aria-label="绘图工具">
+      <button type="button" data-tool="pen" title="画笔 (P)" aria-label="画笔" aria-pressed="true"><svg><use href="#i-pen"></use></svg></button>
+      <button type="button" data-tool="erase" title="橡皮 (E)" aria-label="橡皮" aria-pressed="false"><svg><use href="#i-erase"></use></svg></button>
+      <button type="button" data-tool="pan" title="平移 (H)" aria-label="平移" aria-pressed="false"><svg><use href="#i-pan"></use></svg></button>
+      <i class="divider"></i>
+      <button type="button" id="styles" title="画笔颜色与粗细" aria-label="画笔颜色与粗细" aria-expanded="false" aria-controls="pen-options"><span class="style-color"></span></button>
+      <i class="divider"></i>
+      <button type="button" id="undo" title="撤销 (Ctrl / ⌘ Z)" aria-label="撤销" disabled><svg><use href="#i-undo"></use></svg></button>
+      <button type="button" id="redo" title="重做 (Ctrl / ⌘ Shift Z)" aria-label="重做" disabled><svg><use href="#i-redo"></use></svg></button>
+      <section id="pen-options" hidden aria-label="画笔设置">
+        <div class="option-heading">墨水颜色</div><div class="choices" id="colors" role="group" aria-label="墨水颜色"></div>
+        <div class="option-heading">笔画粗细</div><div class="choices" id="widths" role="group" aria-label="笔画粗细"></div>
+      </section>
+    </div>
+    <div class="status" id="status" role="status" data-status="connecting"><span></span><b>连接中</b></div>
+    <div class="zoom" role="group" aria-label="画布缩放">
+      <button type="button" id="center-canvas" title="恢复到与 PDF 对齐的视图">回到中间</button>
+      <button type="button" id="zoom-out" title="缩小" aria-label="缩小"><svg><use href="#i-minus"></use></svg></button>
+      <button type="button" id="zoom-reset" title="回到画布原点" aria-label="回到画布原点">100%</button>
+      <button type="button" id="zoom-in" title="放大" aria-label="放大"><svg><use href="#i-plus"></use></svg></button>
+    </div>
+  </main>
+  </div>
+</body>
+</html>

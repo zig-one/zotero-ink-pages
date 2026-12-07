@@ -1,0 +1,74 @@
+.ink-reader-pdf {
+  flex: 1 1 0% !important;
+  min-width: 0 !important;
+}
+.ink-reader-panel {
+  --ink-border: color-mix(in srgb, currentColor 16%, transparent);
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  box-sizing: border-box;
+  align-self: stretch;
+  min-width: 0;
+  max-width: 78%;
+  overflow: hidden;
+  color: CanvasText;
+  background: Canvas;
+  font: 13px system-ui, sans-serif;
+}
+.ink-reader-panel > iframe {
+  display: block;
+  flex: 1 1 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  background: white;
+}
+.ink-reader-splitter {
+  width: 5px;
+  flex: 0 0 5px;
+  background: color-mix(in srgb, CanvasText 13%, Canvas);
+  cursor: col-resize;
+  align-self: stretch;
+  touch-action: none;
+}
+.ink-reader-splitter:hover, .ink-reader-splitter:focus-visible { background: #558b85; }
+.ink-reader-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 5px;
+  gap: 3px;
+  border-bottom: 1px solid var(--ink-border);
+}
+.ink-reader-panel button {
+  appearance: none;
+  cursor: pointer;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  padding: 5px 7px;
+  border-radius: 5px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+}
+.ink-reader-panel button:hover, .ink-reader-panel button[aria-pressed=true] {
+  background: color-mix(in srgb, CanvasText 9%, Canvas);
+}
+.ink-reader-panel button:focus-visible, .ink-reader-splitter:focus-visible {
+  outline: 2px solid #4c8f85;
+  outline-offset: -2px;
+}
+.ink-reader-controls > button:last-child { margin-inline-start: auto; font-size: 17px; }
+.ink-reader-drawer:not([hidden]) {
+  display: block;
+  padding: 9px 12px;
+  max-height: 60%;
+  overflow: auto;
+  border-bottom: 1px solid var(--ink-border);
+}
+.ink-reader-drawer > p { margin: 0 0 8px; }
+.ink-reader-drawer > img { display: block; width: 150px; height: 150px; margin: 0 auto 6px; }
+.ink-reader-drawer > input { display: block; box-sizing: border-box; width: 100%; padding: 4px; }
+.ink-reader-drawer > button { border-color: var(--ink-border); margin: 3px 4px 2px 0; }

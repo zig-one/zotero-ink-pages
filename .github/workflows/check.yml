@@ -1,0 +1,26 @@
+name: Tests and packaging
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check browser availability
+        run: google-chrome --version
+      - name: Run storage and browser regressions
+        run: node --test tests/*.test.cjs
+      - name: Build release files twice and compare
+        run: |
+          python3 tools/package.py
+          cp dist/SHA256SUMS "$RUNNER_TEMP/ink-pages-checksums"
+          python3 tools/package.py
+          cd dist
+          sha256sum -c "$RUNNER_TEMP/ink-pages-checksums"
