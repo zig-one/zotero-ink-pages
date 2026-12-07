@@ -69,6 +69,7 @@ async function exerciseSeam() {
   pointer('pointerup', 315, 370);
   await settle();
   assert(window.ops[0]?.id === second.pageId, 'Ink should be saved under the page beneath the pen');
+  assert(window.ops[0].op.stroke.width === 4, 'The native sidebar keeps its page-local default pen');
   assert(Math.abs(window.ops[0].op.stroke.points[0][1] - 55) < 1, 'Wrong page-local Y coordinate');
 
   first.canUndo = second.canUndo = true;
@@ -359,4 +360,83 @@ async function exerciseUnboundedViewport() {
 
 test('panning across the document loads distant pages and preserves unlimited space beyond the paper', t => {
   runBrowser(t, exerciseUnboundedViewport, '#desktop');
+});
+
+async function exerciseWebNib() {
+  const settle = () => new Promise(resolve => setTimeout(resolve, 50));
+  const input = document.getElementById('input');
+  const ink = document.getElementById('ink');
+  input.setPointerCapture = () => {};
+  window.inkBridge.fetchPdfPage = async () => ({
+    image:new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="600" height="850"/>'], {type:'image/svg+xml'})
+  });
+
+  const box = input.getBoundingClientRect();
+  const x = Math.floor(box.width / 2), y = Math.floor(box.height / 2);
+  // Sum the alpha coverage perpendicular to a straight stroke, including
+  // antialiased edge pixels; convert device pixels back to CSS pixels.
+  function thickness(canvas) {
+    const dpr = canvas.height / box.height;
+    const stripe = canvas.getContext('2d').getImageData(
+      Math.round(x * canvas.width / box.width), Math.round((y - 16) * dpr), 1, Math.round(32 * dpr)).data;
+    let coverage = 0;
+    for (let i = 3; i < stripe.length; i += 4) coverage += stripe[i] / 255;
+    return coverage / dpr;
+  }
+  function near(actual, expected, description) {
+    if (Math.abs(actual - expected) > 0.25) throw Error(description + ': expected ' + expected + ', got ' + actual);
+  }
+  function pointer(type, dx, pressure) {
+    input.dispatchEvent(new PointerEvent(type,{clientX:box.left+x+dx, clientY:box.top+y,
+      pointerId:7, pointerType:'pen', button:0, buttons:type === 'pointerup' ? 0 : 1, pressure}));
+  }
+  async function line(pressure) {
+    pointer('pointerdown',-30,pressure);
+    pointer('pointermove',30,pressure);
+    await settle();
+    const width = thickness(input);
+    pointer('pointerup',30,0);
+    await settle();
+    return {width, stroke:window.ops.at(-1).op.stroke};
+  }
+
+  let revision = 0;
+  for (const [index, ratio] of [2.4, 0.4].entries()) {
+    const layer = {pageId:'1.EXAMPLE0.'+index,pageNumber:index+1,pageLabel:String(index+1),height:1.5,
+      referenceWidthRatio:ratio,scroll:{top:0,pageWidth:800,paneWidth:800*ratio},strokes:[]};
+    const publish = () => window.publish({...layer,layers:[layer],pageCount:2,revision:++revision});
+    document.querySelector('#center-canvas').click();
+    publish();
+    await settle();
+    const fresh = await line(.5);
+    near(fresh.width,1.5,'Default web pen width at page calibration ' + ratio);
+
+    // Exercise disk/account replay with the existing page-local width format.
+    layer.strokes = [fresh.stroke];
+    publish();
+    await settle();
+    near(thickness(ink),fresh.width,'Committed and previewed widths');
+    const historical = {...fresh.stroke,width:4};
+    const points = historical.points;
+    const scale = 60 / (points.at(-1)[0] - points[0][0]);
+    layer.strokes = [historical];
+    publish();
+    await settle();
+    near(thickness(ink),4*scale,'Legacy page-local width');
+    input.dispatchEvent(new WheelEvent('wheel',{ctrlKey:true,deltaY:-300*Math.log(2),
+      clientX:box.left+x,clientY:box.top+y}));
+    await settle();
+    near(thickness(ink),8*scale,'Old ink should magnify with the PDF');
+    near((await line(.5)).width,1.5,'New pen width while writing at 200%');
+    const light = await line(.2), heavy = await line(.9);
+    if (heavy.width <= light.width * 1.8) throw Error('Lost pressure variation');
+  }
+
+  document.querySelector('#styles').click();
+  document.querySelector('#widths button').click();
+  if ((await line(.5)).width >= 1.35) throw Error('The thinnest preset should permit finer handwriting');
+}
+
+test('web pen keeps a fine input width across page calibrations and writing zoom; saved ink scales with paper', t => {
+  runBrowser(t, exerciseWebNib, '');
 });

@@ -11,7 +11,10 @@
     ["#293936", "墨黑"], ["#116958", "青绿"], ["#3965ad", "靛蓝"],
     ["#b3473d", "朱红"], ["#946517", "赭黄"], ["#8356a2", "紫罗兰"]
   ];
-  const widths = [2, 4, 7, 11];
+  const webPaper = window.inkPaper;
+  // The tablet palette selects a tip in CSS pixels at normal pressure.
+  // Desktop keeps its existing palette in page-local units.
+  const widths = webPaper ? [0.75, 1.5, 2.5, 4] : [2, 4, 7, 11];
   const connectionText = {
     connected: "已连接", connecting: "连接中", disconnected: "连接中断", closed: "会话已关闭"
   };
@@ -25,7 +28,6 @@
   let resolution = 1;
   let view = { x: 0, y: 0, zoom: 1 };
   const rememberedViews = new Map();
-  const webPaper = window.inkPaper;
   let focusPending = false;
   let requestedViewport = null;
 
@@ -313,7 +315,8 @@
     }, value === color);
   }
   for (const value of widths) {
-    choice(byId("widths"), "粗细 " + value, s => s.style.setProperty("--width", value/1.7 + "px"),
+    choice(byId("widths"), "粗细 " + value + (webPaper ? " px" : ""),
+      s => s.style.setProperty("--width", (webPaper ? value : value/1.7) + "px"),
       () => { width = value; }, value === width);
   }
   for (const button of document.querySelectorAll("button[data-tool]"))
@@ -414,7 +417,10 @@
   function pressurePoint(e) {
     const xy = worldPoint(screenPoint(e), gesture.transform);
     const pressure = e.pointerType === "pen" && e.pressure > 0 ? clamp(e.pressure, 0, 1) : 0.5;
-    return [Math.round(xy[0] * 100) / 100, Math.round(xy[1] * 100) / 100, Math.round(pressure * 1000) / 1000];
+    // Old high-ratio pages can project one local unit to hundreds of CSS
+    // pixels. Keep fine pen movements below a tenth of an input pixel.
+    const digits = Math.max(2, Math.min(12, Math.ceil(Math.log10(gesture.transform.scale * 10))));
+    return [Number(xy[0].toFixed(digits)), Number(xy[1].toFixed(digits)), Math.round(pressure * 1000) / 1000];
   }
 
   function distanceToSegment(p, a, b) {
@@ -502,7 +508,11 @@
       frames: tool === "pan" ? null : frames
     };
     if (tool === "pen") {
-      gesture.stroke = { id: strokeId(), color, width, points: [pressurePoint(e)] };
+      // Convert once using the same frozen transform as the points. After
+      // pen-up, the stored width zooms with the page on every client.
+      const factor = webPaper ? 1 / owner.transform.scale : owner.layer.penWidthFactor || 1;
+      gesture.stroke = {id:strokeId(), color, width:Math.min(100, width * factor),
+        widthModel:"view-css-v1", points:[pressurePoint(e)]};
       repaint();
     } else if (tool === "erase") {
       gesture.candidates = frames.map(({layer, transform: t}) => ({

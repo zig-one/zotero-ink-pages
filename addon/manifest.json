@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "页边手写 · Ink Pages",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "在 Zotero 的 PDF 旁手写，使用平板在同一画布继续。",
   "applications": {
     "zotero": {

@@ -8,9 +8,25 @@ function inkActor(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
 
+// A calibration made against an empty PDF.js page can be dozens of times
+// wider than the real paper. At a ratio of 32 even the old finest 2-unit nib
+// spans 8% of the page. Keep that coordinate system for the centerline, but
+// recover the legacy nib using a reference margin of 300 per 800 page units.
+function penWidthFactor(referenceWidthRatio) {
+  return referenceWidthRatio >= 32 ? 0.375 / referenceWidthRatio : 1;
+}
+
+function sourceStrokeWidth(stroke, referenceWidthRatio) {
+  if (stroke.widthModel === undefined && [2, 4, 7, 11].includes(stroke.width)) {
+    return stroke.width * penWidthFactor(referenceWidthRatio);
+  }
+  return stroke.width;
+}
+
 function validInkStroke(s) {
   return s && inkID(s.id) && typeof s.color === 'string' && /^#[a-f0-9]{6}$/i.test(s.color)
     && Number.isFinite(s.width) && s.width > 0 && s.width <= 100
+    && (s.widthModel === undefined || s.widthModel === 'view-css-v1')
     && Array.isArray(s.points) && s.points.length > 0 && s.points.length <= 100000
     && s.points.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite)
       && p[2] >= 0 && p[2] <= 1);
@@ -117,15 +133,17 @@ var InkStore = class {
         if (action.type === 'erase') {
           for (const id of action.ids) erased.add(id);
         } else if (!added.has(action.stroke.id)) {
-          added.set(action.stroke.id, {stroke:action.stroke, scale, order:action.order ?? index + 1});
+          const width = sourceStrokeWidth(action.stroke, source.referenceWidthRatio) * scale;
+          added.set(action.stroke.id, {stroke:action.stroke, width, scale, order:action.order ?? index + 1});
         }
       });
     }
     return [...added.values()].filter(a => !erased.has(a.stroke.id))
       .sort((a,b) => a.order - b.order || (a.stroke.id < b.stroke.id ? -1 : 1))
-      .map(({stroke,scale}) => scale === 1 ? stroke : {
-        ...stroke, width:stroke.width * scale,
-        points:stroke.points.map(([x,y,p]) => [x*scale,y*scale,p])
+      .map(({stroke,width,scale}) => {
+        if (scale === 1 && width === stroke.width) return stroke;
+        const points = scale === 1 ? stroke.points : stroke.points.map(([x,y,p]) => [x*scale,y*scale,p]);
+        return {...stroke, width, points};
       });
   }
 
@@ -138,9 +156,10 @@ var InkStore = class {
       for (const action of source.actions) {
         const stroke = action.stroke;
         if (!stroke) continue;
+        const width = sourceStrokeWidth(stroke, source.referenceWidthRatio);
         for (const point of stroke.points) {
-          minY = Math.min(minY, (point[1] - stroke.width) * scale);
-          maxY = Math.max(maxY, (point[1] + stroke.width) * scale);
+          minY = Math.min(minY, (point[1] - width) * scale);
+          maxY = Math.max(maxY, (point[1] + width) * scale);
         }
       }
     }
@@ -222,9 +241,10 @@ var InkStore = class {
         if (existing) existing.referenceWidthRatio = ratio;
       }
       this.grants.get(actor).set(pageId,geometry.pageLabel);
+      const referenceWidthRatio = page.referenceWidthRatio || this.pageRatios.get(pageId) || 1;
       return {page, viewport:{
         pageId, pageNumber:geometry.pageIndex + 1, pageLabel:geometry.pageLabel, height:geometry.height,
-        scroll:scroll || null, referenceWidthRatio:page.referenceWidthRatio || this.pageRatios.get(pageId) || 1
+        scroll:scroll || null, referenceWidthRatio, penWidthFactor:penWidthFactor(referenceWidthRatio)
       }};
     }));
     // The polling revision includes every loaded owner page; the neighbor can
@@ -325,6 +345,7 @@ var InkStore = class {
         if (!validInkStroke(s)) throw new Error('笔迹数据无效');
         if (actions.some(a => a.stroke?.id === s.id)) throw new Error('笔迹编号重复');
         payload = {stroke: {id:s.id, color:s.color, width:s.width, points:s.points}};
+        if (s.widthModel !== undefined) payload.stroke.widthModel = s.widthModel;
       } else {
         if (!validInkErase(op.ids)) throw new Error('擦除数据无效');
         payload = {ids: [...new Set(op.ids)]};

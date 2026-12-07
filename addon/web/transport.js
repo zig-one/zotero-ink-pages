@@ -105,7 +105,8 @@
             return;
           }
           const layers = state.layers.map((position,i) => ({...lastState.layers[i], ...position}));
-          lastState = {...lastState, layers, viewport:state.viewport, scroll:state.scroll, referenceWidthRatio:state.referenceWidthRatio, revision:state.revision};
+          lastState = {...lastState, layers, viewport:state.viewport, scroll:state.scroll,
+            referenceWidthRatio:state.referenceWidthRatio, penWidthFactor:state.penWidthFactor, revision:state.revision};
           lastScrollTime = performance.now();
         } else {
           lastState = state;

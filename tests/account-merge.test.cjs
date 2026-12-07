@@ -112,3 +112,57 @@ test('incoming corruption or failed disk commits cannot wipe ink; local writes a
   assert.equal((await b.store.state(DESKTOP)).strokes.length,2);
   assert.equal((await b.store.exportReplica(b.pageId,'B')).sequence,1);
 });
+
+test('legacy placeholder calibration corrects displayed preset width at its source, preserving geometry and history', async () => {
+  const a = machine(1,97.75), b = machine(4,.5);
+  const legacy = {
+    format:1,revision:1,label:'ii',referenceWidthRatio:97.75,
+    actions:[{type:'add',actor:DESKTOP,active:true,stroke:add('legacy',2,0).stroke}],
+    receipts:[{actor:DESKTOP,id:'old'}]
+  };
+  a.saved.set(a.pageId,copy(legacy));
+  const raw = await a.store.exportReplica(a.pageId,'writer');
+  assert.equal(raw.actions[0].stroke.width,4);
+  const local = await a.store.state(DESKTOP);
+  const expectedWidth = 4 * .375 / 97.75;
+  assert.equal(local.penWidthFactor,.375/97.75);
+  assert.equal(local.layers[0].penWidthFactor,local.penWidthFactor);
+  assert.equal(local.strokes[0].width,expectedWidth);
+  assert.deepEqual(copy(local.strokes[0].points),[[2,0,.6]]);
+  assert.equal(a.store.inkBounds(1,a.saved.get(a.pageId)).maxY,expectedWidth);
+  assert.deepEqual(a.saved.get(a.pageId),legacy,'loading and drawing must not migrate the file');
+
+  await b.store.state(DESKTOP);
+  await b.store.importReplica(b.pageId,raw,'receiver');
+  const received = await b.store.state(DESKTOP);
+  assert.equal(received.penWidthFactor,1);
+  assert.equal(received.strokes[0].width*.5,1.5,'at 800px page width the default old nib renders at 1.5px');
+  assert.deepEqual(copy(received.strokes[0].points),[[2*97.75/.5,0,.6]]);
+  assert.equal(b.store.inkBounds(1,b.saved.get(b.pageId)).maxY,3);
+  assert.equal(b.saved.get(b.pageId).replicas[0].actions[0].stroke.width,4);
+  assert.deepEqual(copy(await a.store.exportReplica(a.pageId,'writer')),copy(raw));
+});
+
+test('normalized widths, custom widths, and strokes from healthy calibrations retain their original widths', async () => {
+  const a = machine(1,97.75), b = machine(4,.5);
+  await a.store.state(DESKTOP);
+  const op = add('corrected',2,0);
+  op.stroke.widthModel = 'view-css-v1';
+  await a.store.submit(DESKTOP,a.pageId,op,'new');
+  const custom = add('custom',3,0);
+  custom.stroke.width = .031;
+  await a.store.submit(DESKTOP,a.pageId,custom,'custom');
+  assert.deepEqual(Array.from((await a.store.state(DESKTOP)).strokes,s => s.width),[4,.031]);
+  const snapshot = await a.store.exportReplica(a.pageId,'A');
+  assert.equal(snapshot.actions[0].stroke.widthModel,'view-css-v1');
+
+  await b.store.state(DESKTOP);
+  await b.store.submit(DESKTOP,b.pageId,add('healthy',1,0),'old-healthy');
+  await b.store.importReplica(b.pageId,snapshot,'B');
+  const widths = Object.fromEntries((await b.store.state(DESKTOP)).strokes.map(s => [s.id,s.width]));
+  assert.deepEqual(widths,{healthy:4,corrected:4*97.75/.5,custom:.031*97.75/.5});
+  const bSnapshot = await b.store.exportReplica(b.pageId,'B');
+  await a.store.importReplica(a.pageId,bSnapshot,'A');
+  const healthyAtA = (await a.store.state(DESKTOP)).strokes.find(s => s.id==='healthy');
+  assert.equal(healthyAtA.width,4*(.5/97.75),'destination calibration must not trigger a legacy fix');
+});

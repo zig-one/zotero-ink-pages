@@ -152,6 +152,25 @@ var InkReader = class {
     return context;
   }
 
+  // PDF.js updates the logical viewport and the CSS box separately. An
+  // attached div can temporarily be only its border. Never calibrate a page
+  // from that box: the first measurement is retained alongside its strokes.
+  pageRect(pageView) {
+    const div = pageView?.div, viewport = pageView?.viewport;
+    if (!div?.isConnected || !Number.isFinite(viewport?.width) || !(viewport.width > 0)
+        || !Number.isFinite(viewport.height) || !(viewport.height > 0)) return null;
+    const rect = div.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return null;
+    // PDF.js floors each content dimension in units of --scale-round-*
+    // (fractional output scales). clientWidth/clientHeight omit CSS borders.
+    const width = div.clientWidth ?? rect.width, height = div.clientHeight ?? rect.height;
+    const roundX = parseFloat(div.style?.getPropertyValue("--scale-round-x")) || 1;
+    const roundY = parseFloat(div.style?.getPropertyValue("--scale-round-y")) || 1;
+    if (!(width > 0 && height > 0) || Math.abs(width - viewport.width) > roundX + 1
+        || Math.abs(height - viewport.height) > roundY + 1) return null;
+    return rect;
+  }
+
   pageLayers(reader, viewer, currentIndex, view, item) {
     if (!viewer?.container.clientHeight || !viewer.pagesCount) return [];
     const pane = this.pane?.reader === reader ? this.pane : null;
@@ -185,14 +204,15 @@ var InkReader = class {
     if (context.locked) return context.layers;
     const view = this.pdfView(reader);
     const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
-    const paper = viewer?.getPageView(context.pageIndex)?.div;
+    const pageView = viewer?.getPageView(context.pageIndex);
+    const paper = pageView?.div;
     if (!viewer || context.pageIndex >= viewer.pagesCount) return null;
     if (context.virtualColumn) {
       return this.virtualLayers(context, range, viewer, view);
     }
     if (!paper?.isConnected || (!context.independent && viewer.currentPageNumber !== context.pageIndex + 1)) return null;
-    const rect = paper.getBoundingClientRect();
-    if (!rect.width || !context.scroll || Math.abs(context.scroll.pageWidth - rect.width) > 0.5) return null;
+    const rect = this.pageRect(pageView);
+    if (!rect || !context.scroll || Math.abs(context.scroll.pageWidth - rect.width) > 0.5) return null;
 
     const screenY = paper.ownerDocument.defaultView.mozInnerScreenY;
     const top = rect.top + rect.width * range.from;
@@ -218,10 +238,11 @@ var InkReader = class {
     const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
     if (!viewer || index < 0 || index >= viewer.pagesCount) return null;
     const pv = viewer.getPageView(index);
-    const width = pv?.div?.getBoundingClientRect().width || pv?.viewport?.width;
-    if (!(width > 0)) return null;
-    const pageId = context.libraryID + '.' + context.attachmentKey + '.' + index;
+    const rect = this.pageRect(pv);
     const virtualColumn = !pv?.div?.isConnected || viewer.scrollMode !== 0 || viewer.spreadMode !== 0;
+    const width = rect?.width || (virtualColumn && pv?.viewport?.width);
+    if (!(width > 0) || !Number.isFinite(width)) return null;
+    const pageId = context.libraryID + '.' + context.attachmentKey + '.' + index;
     const offset = independent ? 0 : context.scroll.top;
     const focused = {...context, independent, virtualColumn, pageIndex:index, pageId, layers:[],
       pageLabel:String(view._getPageLabel?.(index) || index + 1),
@@ -240,7 +261,7 @@ var InkReader = class {
     let y = 0;
     for (let index = 0; index < viewer.pagesCount; index++) {
       const size = viewer.getPageView(index)?.viewport;
-      if (!(size?.width > 0 && size.height > 0)) return null;
+      if (!Number.isFinite(size?.width) || !(size.width > 0) || !Number.isFinite(size.height) || !(size.height > 0)) return null;
       rows.push({index, y, width:size.width, height:size.height});
       y += size.height + 4;
     }
@@ -273,8 +294,7 @@ var InkReader = class {
     const rects = new Map();
     const rectAt = index => {
       if (!rects.has(index)) {
-        const div = viewer.getPageView(index)?.div;
-        rects.set(index, div?.isConnected ? div.getBoundingClientRect() : null);
+        rects.set(index, this.pageRect(viewer.getPageView(index)));
       }
       return rects.get(index);
     };
@@ -329,10 +349,9 @@ var InkReader = class {
       const viewport = pageView?.viewport;
       if (bound.referenceWidthRatio > 0 && viewport?.width > 0 && bound.minY >= 0
           && bound.maxY * bound.referenceWidthRatio / 800 <= viewport.height / viewport.width) continue;
-      const paper = pageView?.div;
-      if (!paper?.isConnected) continue;
-      const rect = paper.getBoundingClientRect();
-      if (!rect.width || !rect.height) continue;
+      const rect = this.pageRect(pageView);
+      if (!rect) continue;
+      const paper = pageView.div;
       const scale = rect.width * (bound.referenceWidthRatio || paneWidth / rect.width) / 800;
       if (bound.minY >= 0 && bound.maxY * scale <= rect.height) continue;
       const paperY = paper.ownerDocument.defaultView.mozInnerScreenY + rect.top;
@@ -340,10 +359,10 @@ var InkReader = class {
     }
     const layers = [];
     for (const pageIndex of [...indices].sort((a, b) => a - b)) {
-      const page = viewer.getPageView(pageIndex)?.div;
-      if (!page?.isConnected) continue;
-      const rect = page.getBoundingClientRect();
-      if (!rect.width || !rect.height) continue;
+      const pv = viewer.getPageView(pageIndex);
+      const rect = this.pageRect(pv);
+      if (!rect) continue;
+      const page = pv.div;
       const pageY = page.ownerDocument.defaultView.mozInnerScreenY + rect.top;
       layers.push({
         pageIndex,
@@ -370,13 +389,20 @@ var InkReader = class {
     const parent = item.parentItem;
     const layers = this.pageLayers(reader, viewer, pageIndex, view, item);
     const current = layers.find(layer => layer.pageIndex === pageIndex);
+    if (!current) return null;
+    const first = viewer.getPageView(0);
+    // Detached pages in single-page mode have PDF.js dimensions but no DOM
+    // rectangle. A mounted page whose layout is inconsistent cannot be a base.
+    const firstViewport = first?.viewport;
+    const baseWidth = first?.div?.isConnected ? this.pageRect(first)?.width :
+      (Number.isFinite(firstViewport?.height) && firstViewport.height > 0 ? firstViewport.width : null);
     return {
       libraryID: item.libraryID, attachmentKey: item.key,
       pageIndex, pageLabel: String((stats?.pageIndex === pageIndex ? stats.pageLabel : view?._getPageLabel?.(pageIndex)) || pageIndex + 1),
       title: (parent || item).getDisplayTitle() || item.getField("title") || item.key,
       locked: false, scroll: current?.scroll || null, layers, pageCount: viewer?.pagesCount || 0,
       stackForWeb:!!viewer && (viewer.scrollMode !== 0 || viewer.spreadMode !== 0),
-      paperBaseWidth:viewer?.getPageView(0)?.viewport?.width || current?.scroll?.pageWidth
+      paperBaseWidth:Number.isFinite(baseWidth) && baseWidth > 0 ? baseWidth : current.scroll.pageWidth
     };
   }
 
