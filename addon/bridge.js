@@ -262,9 +262,17 @@ var InkBridge = class InkBridge {
     }
     if (request.path === "/api/state") {
       if (request.method !== "GET") this.fail(405, "请求方法无效");
-      const since = session.pages.has(actor)
-        ? new URLSearchParams(request.queryString).get("since") : null;
-      const state = await this.getState(actor, since);
+      const query = new URLSearchParams(request.queryString);
+      const since = session.pages.has(actor) ? query.get("since") : null;
+      let viewport = null;
+      if (query.has("anchor")) {
+        const from = query.get("from"), to = query.get("to");
+        viewport = {pageId:query.get("anchor"), from:Number(from), to:Number(to)};
+        if (!from || !to || !Number.isFinite(viewport.to - viewport.from) || viewport.from >= viewport.to) {
+          this.fail(400, "画布视野范围无效");
+        }
+      }
+      const state = await this.getState(actor, since, viewport);
       if (session !== this.session) this.fail(410, "配对已关闭");
       if (!session.pages.has(actor)) session.pages.set(actor, new Set());
       if (state.pageId) session.pages.get(actor).add(state.pageId);

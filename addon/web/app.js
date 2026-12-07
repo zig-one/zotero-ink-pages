@@ -26,6 +26,7 @@
   let view = { x: 0, y: 0, zoom: 1 };
   const rememberedViews = new Map();
   let previewPages = null;
+  let requestedViewport = null;
 
   const history = {undo: [], redo: []};
   const layers = () => page.layers?.length ? page.layers : [page];
@@ -62,7 +63,10 @@
       }
     }
     const ratio = layer.referenceWidthRatio > 0 ? layer.referenceWidthRatio : scroll.paneWidth / scroll.pageWidth;
-    return {x:view.x, y:view.y + top * view.zoom, scale:width * ratio * view.zoom / 800, height:height * view.zoom};
+    return {
+      x:view.x, y:view.y + top * view.zoom, scale:width * ratio * view.zoom / 800,
+      pageWidth:width * view.zoom, height:height * view.zoom
+    };
   }
 
   function layerFrames() {
@@ -73,6 +77,7 @@
   // page edge; in a spread equally close edges favor the active reader page.
   function pageUnderPointer(frames, y) {
     let best = frames.find(frame => frame.layer.pageId === page.pageId) || frames[0];
+    if (page.locked) return best;
     let minimum = Infinity;
     for (const frame of frames) {
       const {layer, transform: t} = frame;
@@ -151,6 +156,63 @@
       t.x * resolution, t.y * resolution);
   }
 
+  function covers(range, from, to) {
+    return range?.pageId === page.pageId && range.from <= from && range.to >= to;
+  }
+
+  // The reader's visible pages are enough in follow mode. When the camera
+  // moves independently, ask for the pages under this client's view. Units
+  // are widths of the current PDF page, measured down from its top.
+  function syncViewport() {
+    if (!window.inkBridge?.setViewport) return;
+    const t = transform();
+    let next = null;
+    if (!page.locked && page.pageId && t.pageWidth > 0) {
+      const from = -t.y / t.pageWidth;
+      const to = (logicalHeight - t.y) / t.pageWidth;
+      const scroll = page.scroll;
+      // A tall tablet can see beyond the desktop sheet even at default zoom.
+      // Allow a CSS pixel for subpixel differences between the two frame edges.
+      const extraHeight = scroll.paneHeight > 0 && (
+        from < scroll.top - 1 / t.pageWidth ||
+        to > scroll.top + scroll.paneHeight / scroll.pageWidth + 1 / t.pageWidth
+      );
+      if (view.y !== 0 || view.zoom !== 1 || extraHeight) {
+        if (covers(requestedViewport, from, to)) return;
+        const margin = (to - from) / 2;
+        next = {pageId:page.pageId, from:from - margin, to:to + margin};
+      }
+    }
+    if (!next && !requestedViewport) return;
+    requestedViewport = next;
+    window.inkBridge.setViewport(next);
+    updateStatus();
+  }
+
+  function drawPageGuides(frames) {
+    base.save();
+    base.setTransform(resolution, 0, 0, resolution, 0, 0);
+    base.strokeStyle = "#b0c3b7";
+    base.fillStyle = "#526b5e";
+    base.lineWidth = 1;
+    base.font = "11px system-ui, sans-serif";
+    const rows = new Map();
+    for (const {layer, transform:t} of frames) {
+      const y = Math.round(t.y);
+      if (!(t.height > 0) || y < 0 || y >= logicalHeight) continue;
+      if (!rows.has(y)) rows.set(y, []);
+      rows.get(y).push(layer.pageLabel || layer.pageNumber);
+    }
+    for (const [y, labels] of rows) {
+      base.beginPath();
+      base.moveTo(0, y + 0.5);
+      base.lineTo(logicalWidth, y + 0.5);
+      base.stroke();
+      base.fillText("第 " + labels.join("、") + " 页", 8, y + 14);
+    }
+    base.restore();
+  }
+
   function repaint(redrawBase = false) {
     dirtyBase ||= redrawBase;
     if (frame) return;
@@ -160,6 +222,7 @@
       if (dirtyBase) {
         clearLayer(base);
         const frames = frozen ? gesture.frames : layerFrames();
+        drawPageGuides(frames);
         for (const {layer, transform: t} of frames) {
           applyTransform(base, t);
           const erased = frozen ? gesture.erased?.get(layer.pageId) : null;
@@ -183,6 +246,7 @@
     const dot = 20 * t.scale;
     sheet.style.backgroundSize = dot + "px " + dot + "px";
     sheet.style.backgroundPosition = (t.x % dot) + "px " + (t.y % dot) + "px";
+    syncViewport();
     repaint(true);
   }
 
@@ -262,8 +326,10 @@
     const ready = connection === "connected";
     const status = byId("status");
     status.dataset.status = failed.length ? "error" : connection;
+    const t = transform();
+    const loading = requestedViewport && !covers(page.viewport, -t.y / t.pageWidth, (logicalHeight - t.y) / t.pageWidth);
     status.querySelector("b").textContent = failed.length ? "保存失败"
-      : saving && ready ? "保存中" : connectionText[connection];
+      : saving && ready ? "保存中" : loading && ready ? "正在加载画布" : connectionText[connection];
     byId("undo").disabled = !ready || !historyTarget("undo") || saving || failed.length > 0;
     byId("redo").disabled = !ready || !historyTarget("redo") || saving || failed.length > 0;
     const notice = byId("notice");
@@ -420,6 +486,11 @@
     if (gesture || pinch) return;
     const tool = e.button === 1 ? "pan" : e.button === 5 ? "erase" : activeTool;
     if (tool !== "pan" && (!page.pageId || connection !== "connected")) return;
+    if (tool !== "pan" && requestedViewport) {
+      const t = transform();
+      const y = (position[1] - t.y) / t.pageWidth;
+      if (!covers(page.viewport, y, y)) return;
+    }
     const frames = layerFrames();
     const owner = pageUnderPointer(frames, position[1]);
     gesture = {
@@ -534,7 +605,8 @@
     }
     const moved = changedPage || next.scroll?.top !== page.scroll?.top
       || next.scroll?.pageWidth !== page.scroll?.pageWidth || next.scroll?.paneWidth !== page.scroll?.paneWidth
-      || next.referenceWidthRatio !== page.referenceWidthRatio;
+      || next.scroll?.paneHeight !== page.scroll?.paneHeight
+      || next.referenceWidthRatio !== page.referenceWidthRatio || next.locked !== page.locked;
     const redraw = next.revision !== page.revision;
     page = { ...next, strokes: next.strokes || [] };
     byId("title").textContent = page.title || "手写笔记";

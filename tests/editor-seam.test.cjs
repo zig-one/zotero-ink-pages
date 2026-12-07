@@ -163,3 +163,104 @@ async function exercisePreview() {
 test('in tablet split view ink follows the actual PDF preview at its rendered width', t => {
   runBrowser(t, exercisePreview, '');
 });
+
+async function exerciseUnboundedViewport() {
+  const settle = () => new Promise(resolve => setTimeout(resolve, 80));
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  const input = document.getElementById('input');
+  const ink = document.getElementById('ink');
+  const width = input.clientWidth;
+  const pageHeights = [870, 515, 780, 655, 930, 605, 910];
+  const tops = [];
+  let bottom = 0;
+  const layout = pageHeights.map((height, i) => {
+    const top = bottom;
+    tops.push(top);
+    bottom += height + 12;
+    return {
+      pageId:'1.EXAMPLE0.' + i, pageNumber:i + 1, pageLabel:String(i + 1),
+      height:height / width,
+      scroll:{top:-top / width, pageWidth:width, paneWidth:width},
+      referenceWidthRatio:800 / width, strokes:[], canUndo:false, canRedo:false
+    };
+  });
+  layout[5].strokes = [{id:'far-mark', color:'#ff0000', width:12, points:[[250,155,0.5]]}];
+  const context = { ...layout[0], title:'Variable page sizes', pageCount:layout.length };
+  let revision = 1;
+  const emit = (layers, viewport = null) => {
+    window.publish({...context, viewport, layers, revision:revision++});
+  };
+  // Model the host serving only the PDF's visible layer(s), plus the layers
+  // actually requested by this client. Unknown page heights cannot be guessed
+  // from page 1; the alternating heights exercise document-relative geometry.
+  let acknowledge;
+  const firstAcknowledgement = new Promise(resolve => { acknowledge = resolve; });
+  window.inkBridge.setViewport = async viewport => {
+    if (!viewport) { emit(layout.slice(0, 2)); return; }
+    assert(viewport.pageId === context.pageId, 'Viewport must refer to the selected PDF page');
+    const from = viewport.from * width, to = viewport.to * width;
+    assert(Number.isFinite(from) && Number.isFinite(to) && to > from, 'Invalid drawing viewport');
+    const hits = layout.filter((layer,i) => tops[i] <= to && tops[i] + pageHeights[i] >= from);
+    if (to <= 0) hits.push(layout[0]);
+    if (from >= bottom - 12) hits.push(layout.at(-1));
+    await firstAcknowledgement;
+    emit([...new Set([layout[0],layout[1],...hits])], viewport);
+  };
+  emit(layout.slice(0, 2));
+
+  async function pan(x, y) {
+    input.dispatchEvent(new WheelEvent('wheel', {deltaX:x, deltaY:y}));
+    await settle();
+  }
+  async function dot(x, y) {
+    const rect = input.getBoundingClientRect();
+    input.setPointerCapture = () => {};
+    for (const type of ['pointerdown','pointerup']) {
+      input.dispatchEvent(new PointerEvent(type, {
+        clientX:rect.left+x, clientY:rect.top+y, pointerId:1, pointerType:'pen',
+        pressure:.5, button:0, buttons:type==='pointerup'?0:1
+      }));
+    }
+    await settle();
+    return window.ops.at(-1);
+  }
+  await pan(0,tops[5]);
+  await dot(290,190);
+  assert(window.ops.every(op => op.id === layout[5].pageId),
+    'A gesture before the new viewport arrives must not use stale page ownership');
+  acknowledge();
+  await settle();
+  const ratio = ink.width / width;
+  const pixel = ink.getContext('2d').getImageData(Math.round(250*ratio),Math.round(155*ratio),1,1).data;
+  assert(pixel[0]>240 && pixel[1]<20 && pixel[3]>80, 'Ink on page 6 must appear when the drawing viewport reaches it');
+  const far = await dot(280,210);
+  assert(far?.id===layout[5].pageId, 'Drawing should anchor to page 6, independently of the PDF scroll');
+  const firstPoint = far.op.stroke.points[0];
+  assert(Math.abs(firstPoint[0]-280)<1 && Math.abs(firstPoint[1]-210)<1, 'Stroke has incorrect page-relative position');
+
+  await pan(20000,bottom-tops[5]+12000);
+  const after = await dot(280,210);
+  assert(after?.id===layout.at(-1).pageId, 'Ink beyond the last PDF page must anchor to that page');
+  assert(after.op.stroke.points[0][0]>20000 && after.op.stroke.points[0][1]>12000,
+    'Ink coordinates were clipped to the edges of the document');
+  await pan(-40000,-bottom-24000);
+  const before = await dot(280,210);
+  assert(before?.id===layout[0].pageId && before.op.stroke.points[0][0]<-19000 && before.op.stroke.points[0][1]<-11000,
+    'Ink above and left of the first page must remain writable');
+  document.getElementById('center-canvas').click();
+  await settle();
+  const centered = await dot(280,210);
+  assert(centered?.id===layout[0].pageId && Math.abs(centered.op.stroke.points[0][1]-210)<1,
+    'Returning to center should recover the computer reading position');
+
+  context.locked = true;
+  emit(layout.slice(0,2));
+  await pan(0,tops[1]+130);
+  const locked = await dot(250,155);
+  assert(locked?.id===context.pageId && locked.op.stroke.points[0][1]>pageHeights[0],
+    'The locked page must own new ink written in its extended space');
+}
+
+test('panning across the document loads distant pages and preserves unlimited space beyond the paper', t => {
+  runBrowser(t, exerciseUnboundedViewport, '#desktop');
+});

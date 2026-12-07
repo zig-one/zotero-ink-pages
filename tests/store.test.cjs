@@ -139,3 +139,71 @@ test('an older page can supply ink several page heights away after a restart', a
   assert.deepEqual(ids(shared.layers[0]),['long']);
   assert.deepEqual(ids(shared),[]);
 });
+
+test('a client can load and edit distant paper without changing another client’s viewport', async () => {
+  const {files} = fixture();
+  const item = {libraryID:1, key:context.attachmentKey};
+  const readerSource = readFileSync(require.resolve('../addon/reader.js'),'utf8');
+  const Reader = vm.runInNewContext(readerSource + '\nInkReader;', {Zotero:{Items:{get:() => item}}});
+  const adapter = Object.create(Reader.prototype);
+  const heights = [880, 460, 1120, 900, 640, 870, 710];
+  const widths = [800, 720, 680, 820, 800, 900, 920];
+  let top = -60;
+  const boxes = heights.map((height,i) => {
+    const box = {top, bottom:top+height, height, width:widths[i]};
+    top = box.bottom + 13;
+    return box;
+  });
+  const doc = {defaultView:{mozInnerScreenY:30}};
+  const viewer = {
+    pagesCount:boxes.length, currentPageNumber:1, scrollMode:0, spreadMode:0,
+    container:{clientHeight:480, ownerDocument:doc, getBoundingClientRect:() => ({top:30})},
+    _getVisiblePages:() => ({views:[{id:1}]}),
+    getPageView:index => ({
+      viewport:boxes[index],
+      div:{isConnected:true, ownerDocument:doc, getBoundingClientRect:() => boxes[index]}
+    })
+  };
+  const view = {_iframeWindow:{PDFViewerApplication:{pdfViewer:viewer}}};
+  const nativeReader = {itemID:1};
+  adapter.activeReader = () => nativeReader;
+  adapter.pdfView = () => view;
+  adapter.preferredWidth = 480;
+  const store = new InkStore(files,(context,range) => adapter.canvasLayers(context, range));
+  const layers = adapter.pageLayers(nativeReader,viewer,0,view,item);
+  store.selectPage({...context,...layers[0], pageCount:boxes.length, layers});
+  const desk = await store.state('desktop');
+  const tablet = await store.state('tablet');
+  const farPageId = store.id(item.libraryID,item.key,5);
+  const range = {
+    pageId:desk.pageId, from:(boxes[5].top-boxes[0].top+20)/widths[0],
+    to:(boxes[5].top-boxes[0].top+360)/widths[0]
+  };
+  assert.deepEqual(Array.from(desk.layers,l => l.pageNumber),[1,2]);
+  const panned = await store.state('tablet',tablet.revision,range);
+  assert.equal(panned.viewport.from,range.from);
+  const far = panned.layers.find(l => l.pageId===farPageId);
+  assert.ok(far, 'Page 6 should be exposed to the panned tablet');
+  assert.equal(far.scroll.pageWidth,widths[5]);
+  assert.ok(Math.abs(far.scroll.top - (30-boxes[5].top)/widths[5]) < 1e-10);
+  assert.equal((await store.state('tablet',panned.revision,range)).revision,panned.revision);
+  const slightlyMoved = {...range, from:range.from+.01, to:range.to+.01};
+  const delta = await store.state('tablet',panned.revision,slightlyMoved);
+  assert.equal(delta.viewportOnly,true);
+  assert.equal(delta.viewport.from,slightlyMoved.from);
+  await assert.rejects(store.submit('desktop',farPageId,stroke('unauthorized'),'req'));
+  await store.submit('tablet',farPageId,stroke('here'),'req');
+  assert.deepEqual(ids((await store.state('tablet',null,range)).layers.find(l=>l.pageId===farPageId)),['here']);
+  assert.deepEqual(Object.keys(await store.state('desktop',desk.revision)),['revision']);
+  for (const invalidRange of [{...range,to:range.from},{...range,pageId:farPageId}]) {
+    const fallback = await store.state('tablet',null,invalidRange);
+    assert.equal(fallback.viewport,null);
+    assert.deepEqual(Array.from(fallback.layers,l => l.pageNumber),[1,2]);
+  }
+  const beyond = await store.state('tablet',null,{pageId:desk.pageId,from:1000,to:1000.75});
+  assert.ok(beyond.layers.some(l => l.pageNumber===7),'The last page anchors free space beyond the PDF');
+  // The host changed tabs before its regular context update. Stale geometry
+  // requests cannot cause another attachment to leak into the current state.
+  item.key = 'ZZ2CD345';
+  assert.equal((await store.state('tablet',null,range)).viewport,null);
+});

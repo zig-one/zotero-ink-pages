@@ -1,8 +1,53 @@
+// Account replicas contain one computer's history, keyed by a durable local
+// installation ID. The numeric library ID is meaningful only on the host.
+function inkID(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
+}
+
+function inkActor(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+}
+
+function validInkStroke(s) {
+  return s && inkID(s.id) && typeof s.color === 'string' && /^#[a-f0-9]{6}$/i.test(s.color)
+    && Number.isFinite(s.width) && s.width > 0 && s.width <= 100
+    && Array.isArray(s.points) && s.points.length > 0 && s.points.length <= 100000
+    && s.points.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite)
+      && p[2] >= 0 && p[2] <= 1);
+}
+
+function validInkErase(ids) {
+  return Array.isArray(ids) && ids.length <= 100000 && ids.every(inkID);
+}
+
+function validInkHistory(snapshot) {
+  const adds = new Set();
+  return typeof snapshot.label === 'string'
+    && (snapshot.referenceWidthRatio == null || Number.isFinite(snapshot.referenceWidthRatio) && snapshot.referenceWidthRatio > 0)
+    && Array.isArray(snapshot.receipts) && snapshot.receipts.every(r => r && inkActor(r.actor) && inkID(r.id))
+    && Array.isArray(snapshot.actions) && snapshot.actions.every(a => {
+      if (!a || !inkActor(a.actor) || typeof a.active !== 'boolean'
+          || (a.redo !== undefined && (!Number.isSafeInteger(a.redo) || a.redo < 0))
+          || (a.order !== undefined && (!Number.isSafeInteger(a.order) || a.order < 0))) return false;
+      if (a.type === 'erase') return validInkErase(a.ids);
+      if (a.type !== 'add' || !validInkStroke(a.stroke) || adds.has(a.stroke.id)) return false;
+      adds.add(a.stroke.id);
+      return true;
+    });
+}
+
+function ownSequence(page) {
+  // Before account sync, revision counted local operations exclusively.
+  return page.ownSequence ?? page.revision;
+}
+
 // The filesystem adapter writes a complete page atomically. Mutations are serialized
 // through the write acknowledgment so simultaneous devices cannot overwrite one another.
 var InkStore = class {
-  constructor(files) {
+  constructor(files, canvasLayers) {
     this.files = files;
+    this.canvasLayers = canvasLayers;
+    this.clientViews = new Map();
     this.tail = Promise.resolve();
     this.cache = new Map();
     this.active = null;
@@ -22,7 +67,7 @@ var InkStore = class {
       || context?.title !== old?.title || context?.pageLabel !== old?.pageLabel
       || context?.pageCount !== old?.pageCount;
     const moved = scroll?.top !== old?.scroll?.top || scroll?.pageWidth !== old?.scroll?.pageWidth
-      || scroll?.paneWidth !== old?.scroll?.paneWidth
+      || scroll?.paneWidth !== old?.scroll?.paneWidth || scroll?.paneHeight !== old?.scroll?.paneHeight
       || JSON.stringify(context?.layers) !== JSON.stringify(old?.layers);
     if (!metadataChanged && !moved) return;
     this.active = context && {...context, pageId};
@@ -58,25 +103,43 @@ var InkStore = class {
     return this.cache.get(id) || this.remember(id, data || { format: 1, label: '', actions: [], receipts: [], revision: 0 });
   }
 
-  visible(actions) {
+  visible(page, ratio) {
     const erased = new Set();
-    for (const action of actions) {
-      if (action.active && action.type === 'erase') {
-        for (const id of action.ids) erased.add(id);
-      }
+    const added = new Map();
+    // Duplicate pre-sync backups may contain the very same stroke IDs.
+    // Iterate remote histories in stable order; equal IDs are drawn once.
+    for (const source of [page, ...(page.replicas || [])]) {
+      const scale = source === page ? 1 : (source.referenceWidthRatio || ratio) / ratio;
+      source.actions.forEach((action,index) => {
+        if (!action.active) return;
+        if (action.type === 'erase') {
+          for (const id of action.ids) erased.add(id);
+        } else if (!added.has(action.stroke.id)) {
+          added.set(action.stroke.id, {stroke:action.stroke, scale, order:action.order ?? index + 1});
+        }
+      });
     }
-    return actions.filter(a => a.active && a.type === 'add' && !erased.has(a.stroke.id)).map(a => a.stroke);
+    return [...added.values()].filter(a => !erased.has(a.stroke.id))
+      .sort((a,b) => a.order - b.order || (a.stroke.id < b.stroke.id ? -1 : 1))
+      .map(({stroke,scale}) => scale === 1 ? stroke : {
+        ...stroke, width:stroke.width * scale,
+        points:stroke.points.map(([x,y,p]) => [x*scale,y*scale,p])
+      });
   }
 
   inkBounds(pageIndex, page) {
     let minY = Infinity, maxY = -Infinity;
+    const ratio = page.referenceWidthRatio || 1;
     // Include undone ink: a later redo can make any stored stroke visible again.
-    for (const action of page.actions) {
-      const stroke = action.stroke;
-      if (!stroke) continue;
-      for (const point of stroke.points) {
-        minY = Math.min(minY, point[1] - stroke.width);
-        maxY = Math.max(maxY, point[1] + stroke.width);
+    for (const source of [page, ...(page.replicas || [])]) {
+      const scale = source === page ? 1 : (source.referenceWidthRatio || ratio) / ratio;
+      for (const action of source.actions) {
+        const stroke = action.stroke;
+        if (!stroke) continue;
+        for (const point of stroke.points) {
+          minY = Math.min(minY, (point[1] - stroke.width) * scale);
+          maxY = Math.max(maxY, (point[1] + stroke.width) * scale);
+        }
       }
     }
     return {pageIndex, minY, maxY, referenceWidthRatio:page.referenceWidthRatio};
@@ -107,13 +170,34 @@ var InkStore = class {
     return this.boundsByDocument.get(prefix).values();
   }
 
-  async state(actor, since) {
+  async state(actor, since, requestedView) {
     await this.tail;
     const context = this.active;
     const version = this.contextVersion;
     const scrollVersion = this.scrollVersion;
     if (!context) return {pageId:null, revision:String(version), layers:[], strokes:[], canUndo:false, canRedo:false};
-    const geometries = [...(context.layers || [])];
+    let viewport = null;
+    let viewVersion = 0;
+    let source = context.layers;
+    if (requestedView?.pageId === context.pageId && Number.isFinite(requestedView.from)
+        && Number.isFinite(requestedView.to) && requestedView.from < requestedView.to
+        && Number.isFinite(requestedView.to - requestedView.from)) {
+      // The reader resolves geometry against the active attachment. Client input
+      // describes a viewing rectangle, never file names or a list of writable IDs.
+      const resolved = this.canvasLayers?.(context, requestedView);
+      if (resolved) {
+        source = resolved;
+        viewport = {pageId:context.pageId, from:requestedView.from, to:requestedView.to};
+        const geometryKey = JSON.stringify([viewport, source]);
+        let previous = this.clientViews.get(actor);
+        if (previous?.geometryKey !== geometryKey) {
+          previous = {geometryKey, version:(previous?.version || 0) + 1};
+          this.clientViews.set(actor, previous);
+        }
+        viewVersion = previous.version;
+      }
+    }
+    const geometries = [...(source || [])];
     if (!geometries.some(g => g.pageIndex === context.pageIndex)) geometries.push(context);
     if (!this.grants.has(actor)) this.grants.set(actor, new Map());
     const pages = await Promise.all(geometries.map(async geometry => {
@@ -135,16 +219,16 @@ var InkStore = class {
     // The polling revision includes every loaded owner page; the neighbor can
     // be edited while the primary PDF page stays the same.
     const inkRevision = version + '/' + pages.map(({page,viewport}) => viewport.pageNumber + ':' + page.revision).join(',');
-    const revision = inkRevision + '/' + scrollVersion;
+    const revision = inkRevision + '/' + scrollVersion + (viewport ? '~' + viewVersion : '');
     if (since === revision) return {revision};
     const partial = typeof since === 'string' && since.startsWith(inkRevision + '/');
     const layers = pages.map(({page,viewport}) => partial ? viewport : {
-      ...viewport, strokes:this.visible(page.actions), inkRevision:page.revision,
+      ...viewport, strokes:this.visible(page,viewport.referenceWidthRatio), inkRevision:page.revision,
       canUndo:page.actions.some(a => a.actor === actor && a.active),
       canRedo:page.actions.some(a => a.actor === actor && a.redo)
     });
     const current = layers.find(layer => layer.pageId === context.pageId);
-    const state = {...current, layers, inkRevision, revision};
+    const state = {...current, layers, inkRevision, revision, viewport};
     if (partial) return {...state, viewportOnly:true};
     return {...state, title:context.title, locked:context.locked, pageCount:context.pageCount};
   }
@@ -155,22 +239,70 @@ var InkStore = class {
     const result = [];
     for (const id of await this.files.list(prefix)) {
       const page = await this.load(id);
-      if (this.visible(page.actions).length) {
+      if (this.visible(page,page.referenceWidthRatio || 1).length) {
         result.push({pageIndex: Number(id.slice(prefix.length)), pageLabel: page.label});
       }
     }
     return result.sort((a, b) => a.pageIndex - b.pageIndex);
   }
 
-  submit(actor, id, op, requestId) {
-    const job = this.tail.then(() => this.write(actor, id, op, requestId));
+  async exportReplica(id, deviceId) {
+    if (!inkID(deviceId) || !/^\d+\.[A-Z0-9]{8}\.\d+$/.test(id)) throw new Error('无效的同步标识');
+    await this.tail;
+    const page = await this.load(id);
+    const sequence = ownSequence(page);
+    if (!sequence) return null;
+    return {
+      deviceId, sequence, referenceWidthRatio:page.referenceWidthRatio || null,
+      label:page.label, actions:page.actions, receipts:page.receipts
+    };
+  }
+
+  importReplica(id, snapshot, localDeviceId) {
+    return this.enqueue(async () => {
+      if (typeof id !== 'string' || !/^\d+\.[A-Z0-9]{8}\.\d+$/.test(id) || !inkID(localDeviceId)
+          || !snapshot || !inkID(snapshot.deviceId) || !Number.isSafeInteger(snapshot.sequence)
+          || snapshot.sequence < 1) throw new Error('无效的同步标识');
+      const old = await this.load(id);
+      const own = snapshot.deviceId === localDeviceId;
+      const replicas = old.replicas || [];
+      const previous = own ? ownSequence(old) : replicas.find(r => r.deviceId === snapshot.deviceId)?.sequence || 0;
+      if (snapshot.sequence <= previous) return false;
+      if (!validInkHistory(snapshot)) throw new Error('无效的手写同步记录');
+
+      // Keep local undo/redo and deduplication scoped to the writer. A received
+      // snapshot supersedes only the earlier snapshot from that same writer.
+      const next = {...old, revision:old.revision + 1, ownSequence:ownSequence(old)};
+      if (own) {
+        Object.assign(next,{actions:snapshot.actions, receipts:snapshot.receipts, ownSequence:snapshot.sequence,
+          label:snapshot.label, referenceWidthRatio:snapshot.referenceWidthRatio || old.referenceWidthRatio});
+        next.replicas = replicas.filter(r => r.deviceId !== localDeviceId);
+      } else {
+        next.replicas = [...replicas.filter(r => r.deviceId !== snapshot.deviceId), snapshot]
+          .sort((a,b) => a.deviceId < b.deviceId ? -1 : 1);
+        next.referenceWidthRatio ||= this.pageRatios.get(id) || snapshot.referenceWidthRatio || undefined;
+        next.label ||= snapshot.label;
+      }
+      // Advance our logical paint order past every received stroke. Future
+      // local strokes then paint on top, while concurrent strokes use ID ties.
+      next.revision = snapshot.actions.reduce((max,a,i) => Math.max(max, a.order ?? i + 1, a.redo || 0), next.revision);
+      await this.persist(id,next,true);
+      return true;
+    });
+  }
+
+  enqueue(fn) {
+    const job = this.tail.then(fn);
     this.tail = job.catch(() => {});
     return job;
   }
 
+  submit(actor, id, op, requestId) {
+    return this.enqueue(() => this.write(actor, id, op, requestId));
+  }
+
   async write(actor, id, op, requestId) {
-    const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
-    if (!this.grants.get(actor)?.has(id) || !validId(requestId)) throw new Error('请重新连接此手写页');
+    if (!this.grants.get(actor)?.has(id) || !inkID(requestId)) throw new Error('请重新连接此手写页');
     const old = await this.load(id);
     if (old.receipts.some(r => r.actor === actor && r.id === requestId)) return;
     const actions = old.actions.slice();
@@ -178,21 +310,17 @@ var InkStore = class {
       let payload;
       if (op.type === 'add') {
         const s = op.stroke;
-        if (!s || !validId(s.id) || !/^#[a-f0-9]{6}$/i.test(s.color)
-            || !Number.isFinite(s.width) || s.width <= 0 || s.width > 100
-            || !Array.isArray(s.points) || !s.points.length || s.points.length > 100000
-            || !s.points.every(p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite)
-              && p[2] >= 0 && p[2] <= 1)) throw new Error('笔迹数据无效');
+        if (!validInkStroke(s)) throw new Error('笔迹数据无效');
         if (actions.some(a => a.stroke?.id === s.id)) throw new Error('笔迹编号重复');
         payload = {stroke: {id:s.id, color:s.color, width:s.width, points:s.points}};
       } else {
-        if (!Array.isArray(op.ids) || op.ids.length > 100000 || !op.ids.every(validId)) throw new Error('擦除数据无效');
+        if (!validInkErase(op.ids)) throw new Error('擦除数据无效');
         payload = {ids: [...new Set(op.ids)]};
       }
       actions.forEach((a, i) => {
         if (a.actor === actor && a.redo) actions[i] = {...a, redo: 0};
       });
-      actions.push({type:op.type, actor, active:true, ...payload});
+      actions.push({type:op.type, actor, active:true, order:old.revision + 1, ...payload});
     } else if (op.type === 'undo' || op.type === 'redo') {
       let index = -1;
       for (let i = 0; i < actions.length; i++) {
@@ -203,14 +331,22 @@ var InkStore = class {
       if (index >= 0) actions[index] = {...actions[index], active:op.type === 'redo', redo:op.type === 'undo' ? old.revision + 1 : 0};
     } else throw new Error('未知的画布操作');
     const label = this.grants.get(actor).get(id) || old.label || String(Number(id.split('.').pop()) + 1);
-    const next = {...old, label, actions, revision:old.revision + 1, receipts:[...old.receipts, {actor, id:requestId}]};
+    const next = {...old, label, actions, revision:old.revision + 1, ownSequence:ownSequence(old) + 1, receipts:[...old.receipts, {actor, id:requestId}]};
     const ratio = old.referenceWidthRatio || this.pageRatios.get(id);
     if (ratio) next.referenceWidthRatio = ratio;
+    await this.persist(id,next,op.type === 'add');
+    // The disk commit already succeeded. A failed sync wake-up is recoverable
+    // from the page's ownSequence on the next scan.
+    try { this.onLocalWrite?.(id); }
+    catch (error) { if (typeof Zotero !== 'undefined') Zotero.logError(error); }
+  }
+
+  async persist(id,next,updateBounds) {
     await this.files.save(id, next);
     this.remember(id, next);
     const split = id.lastIndexOf('.') + 1;
     const bounds = this.boundsByDocument.get(id.slice(0,split));
-    if (bounds && (op.type === 'add' || !bounds.has(id))) {
+    if (bounds && (updateBounds || !bounds.has(id))) {
       bounds.set(id, this.inkBounds(Number(id.slice(split)),next));
     }
     this.notify();

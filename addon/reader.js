@@ -1,8 +1,10 @@
 /* Zotero 10 exposes reader toolbar events publicly. Page statistics and the
  * reader's browser element are version-specific and are accessed here only. */
 var InkReader = class {
-  constructor({rootURI, selectPage, getPages, getInkBounds, startPairing, stopPairing, bindEditor, log}) {
-    Object.assign(this, {rootURI, selectPage, getPages, getInkBounds, startPairing, stopPairing, bindEditor, log});
+  constructor({rootURI, selectPage, getPages, getInkBounds, accountStatus, retryAccountSync,
+    startPairing, stopPairing, bindEditor, log}) {
+    Object.assign(this, {rootURI, selectPage, getPages, getInkBounds, accountStatus, retryAccountSync,
+      startPairing, stopPairing, bindEditor, log});
     this.shown = false;
     this.lockedPages = new WeakMap();
     this.pairing = null;
@@ -103,6 +105,7 @@ var InkReader = class {
         const {lock} = this.pane;
         lock.textContent = context.locked ? "解锁第 " + context.pageLabel + " 页" : "锁定本页";
         lock.setAttribute("aria-pressed", String(context.locked));
+        if (this.pane.drawerKind === 'pages' && !this.pane.drawer.hidden) this.refreshAccountStatus(context);
       }
       this.lastError = null;
     } catch (error) {
@@ -157,7 +160,8 @@ var InkReader = class {
     // their origins in the same screen CSS pixels, including nested frames.
     const anchor = sheet?.clientHeight ? sheet : viewer.container;
     const anchorY = anchor.ownerDocument.defaultView.mozInnerScreenY + anchor.getBoundingClientRect().top;
-    const anchorBottom = anchorY + anchor.clientHeight;
+    const paneHeight = anchor.clientHeight;
+    const anchorBottom = anchorY + paneHeight;
     const paneWidth = sheet?.clientWidth || this.preferredWidth;
     const visible = viewer._getVisiblePages().views.map(page => page.id - 1);
     const indices = new Set();
@@ -166,6 +170,94 @@ var InkReader = class {
     for (const index of [currentIndex, ...visible]) {
       for (let i = Math.max(0, index - 1); i <= Math.min(viewer.pagesCount - 1, index + 1); i++) indices.add(i);
     }
+    return this.describeLayers(viewer, view, item, indices, anchorY, paneWidth, paneHeight, anchorY, anchorBottom);
+  }
+
+  // Range coordinates are relative to the current PDF page, in page widths.
+  // Each editor has its own pan and zoom. Measuring here does not scroll the
+  // reader or change the context sent to another editor.
+  canvasLayers(context, range) {
+    if (!context || !range || range.pageId !== context.pageId ||
+        !Number.isFinite(range.from) || !Number.isFinite(range.to) || range.to <= range.from) return null;
+    const reader = this.activeReader();
+    const item = reader && Zotero.Items.get(reader.itemID);
+    if (item?.libraryID !== context.libraryID || item?.key !== context.attachmentKey) return null;
+    if (context.locked) return context.layers;
+    const view = this.pdfView(reader);
+    const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
+    const paper = viewer?.getPageView(context.pageIndex)?.div;
+    if (!paper?.isConnected || viewer.currentPageNumber !== context.pageIndex + 1) return null;
+    const rect = paper.getBoundingClientRect();
+    if (!rect.width || !context.scroll || Math.abs(context.scroll.pageWidth - rect.width) > 0.5) return null;
+
+    const screenY = paper.ownerDocument.defaultView.mozInnerScreenY;
+    const top = rect.top + rect.width * range.from;
+    const bottom = rect.top + rect.width * range.to;
+    const anchorY = screenY + rect.top + rect.width * context.scroll.top;
+    const indices = this.pagesIntersecting(viewer, top, bottom);
+    const extra = this.describeLayers(viewer, view, item, indices, anchorY, context.scroll.paneWidth, context.scroll.paneHeight,
+      screenY + top, screenY + bottom);
+    const combined = new Map(context.layers.map(layer => [layer.pageIndex, layer]));
+    for (const layer of extra) {
+      if (!combined.has(layer.pageIndex)) combined.set(layer.pageIndex, layer);
+    }
+    return [...combined.values()].sort((a, b) => a.pageIndex - b.pageIndex);
+  }
+
+  pagesIntersecting(viewer, top, bottom) {
+    const count = viewer.pagesCount;
+    const indices = new Set();
+    const rects = new Map();
+    const rectAt = index => {
+      if (!rects.has(index)) {
+        const div = viewer.getPageView(index)?.div;
+        rects.set(index, div?.isConnected ? div.getBoundingClientRect() : null);
+      }
+      return rects.get(index);
+    };
+    // In a single continuous column, both page tops and bottoms are
+    // monotonic even in mixed-size PDFs. Most pans inspect O(log N + visible)
+    // rectangles. Spreads and wrapped rows can have overlapping Y ranges.
+    if (viewer.scrollMode === 0 && viewer.spreadMode === 0) {
+      let low = 0;
+      let high = count;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        const rect = rectAt(mid);
+        if (!rect || !rect.height) break;
+        if (rect.bottom < top) low = mid + 1;
+        else high = mid;
+      }
+      if (low === high) {
+        // Always return adjacent edges in gaps, and the end page if the
+        // viewport has moved entirely above or below the document.
+        for (let index = Math.max(0, low - 1); index < count; index++) {
+          const rect = rectAt(index);
+          if (!rect?.height) continue;
+          indices.add(index);
+          if (rect.top > bottom) break;
+        }
+        return indices;
+      }
+    }
+
+    let above = -1, below = -1;
+    let aboveEdge = -Infinity, belowEdge = Infinity;
+    for (let index = 0; index < count; index++) {
+      const rect = rectAt(index);
+      if (!rect?.height) continue;
+      if (rect.bottom < top) {
+        if (rect.bottom > aboveEdge) { above = index; aboveEdge = rect.bottom; }
+      } else if (rect.top > bottom) {
+        if (rect.top < belowEdge) { below = index; belowEdge = rect.top; }
+      } else indices.add(index);
+    }
+    if (above >= 0) indices.add(above);
+    if (below >= 0) indices.add(below);
+    return indices;
+  }
+
+  describeLayers(viewer, view, item, indices, anchorY, paneWidth, paneHeight, top, bottom) {
     // Older notebooks may have handwriting several page heights beyond its
     // owner. Use actual stroke bounds to include those owners when scrolling.
     for (const bound of this.getInkBounds?.(item.libraryID, item.key) || []) {
@@ -181,7 +273,7 @@ var InkReader = class {
       const scale = rect.width * (bound.referenceWidthRatio || paneWidth / rect.width) / 800;
       if (bound.minY >= 0 && bound.maxY * scale <= rect.height) continue;
       const paperY = paper.ownerDocument.defaultView.mozInnerScreenY + rect.top;
-      if (paperY + bound.maxY * scale >= anchorY && paperY + bound.minY * scale <= anchorBottom) indices.add(bound.pageIndex);
+      if (paperY + bound.maxY * scale >= top && paperY + bound.minY * scale <= bottom) indices.add(bound.pageIndex);
     }
     const layers = [];
     for (const pageIndex of [...indices].sort((a, b) => a - b)) {
@@ -194,7 +286,7 @@ var InkReader = class {
         pageIndex,
         pageLabel: String(view?._getPageLabel?.(pageIndex) || pageIndex + 1),
         height: rect.height / rect.width,
-        scroll: {top: (anchorY - pageY) / rect.width, pageWidth: rect.width, paneWidth}
+        scroll: {top: (anchorY - pageY) / rect.width, pageWidth: rect.width, paneWidth, paneHeight}
       });
     }
     return layers;
@@ -378,7 +470,27 @@ var InkReader = class {
           } catch (error) { drawer.textContent = "无法跳转页码：" + error; }
         }));
       }
+      if (this.accountStatus) {
+        const line = this.element(drawer.ownerDocument, "p");
+        pane.accountMessage = this.element(drawer.ownerDocument, "span");
+        pane.retrySync = this.control(drawer.ownerDocument, "重试", () => this.retryAccountSync());
+        line.append(pane.accountMessage, pane.retrySync);
+        drawer.append(line);
+        this.refreshAccountStatus(context);
+      }
     } catch (error) { drawer.textContent = "读取手写页失败：" + error; }
+  }
+
+  refreshAccountStatus(context) {
+    const pane = this.pane;
+    if (!pane?.accountMessage?.isConnected) return;
+    const status = this.accountStatus(context.libraryID);
+    let message = "个人文库 · 笔迹随 Zotero 数据同步";
+    if (!status) message = "群组文库 · 笔迹仅保存在本机";
+    else if (status.lastError) message = "笔迹已保存在本机，同步笔记尚未就绪。";
+    else if (status.pending) message = "正在整理 Zotero 同步笔记…";
+    if (pane.accountMessage.textContent !== message) pane.accountMessage.textContent = message;
+    pane.retrySync.hidden = !status?.lastError;
   }
 
   async showPairing() {

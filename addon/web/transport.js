@@ -53,7 +53,13 @@
     const timer = setTimeout(() => abort.abort(), 10000);
     try {
       if (writing) headers['Content-Type'] = 'application/json';
-      const url = writing ? '/api/op' : '/api/state?since=' + encodeURIComponent(message.since || '');
+      const query = new URLSearchParams({since:message.since || ''});
+      if (message.viewport) {
+        query.set('anchor', message.viewport.pageId);
+        query.set('from', message.viewport.from);
+        query.set('to', message.viewport.to);
+      }
+      const url = writing ? '/api/op' : '/api/state?' + query;
       const response = await fetch(url, {
         method:writing ? 'POST' : 'GET', headers, cache:'no-store', signal:abort.signal,
         body:writing ? JSON.stringify({pageId:message.pageId, op:message.op, requestId:message.requestId}) : undefined
@@ -65,6 +71,7 @@
   }
 
   let revision = null, lastState, status = 'connecting', listener, onStatus;
+  let viewport = null;
   let lastScrollTime = -Infinity;
   let tail = Promise.resolve();
   function enqueue(fn) {
@@ -84,7 +91,9 @@
   }
   async function refresh() {
     try {
-      const state = await request({method:'state', since:revision});
+      const wanted = viewport;
+      const state = await request({method:'state', since:revision, viewport:wanted});
+      if (wanted !== viewport) return;
       if (state && state.revision !== revision) {
         if (state.viewportOnly) {
           // A scroll update refers to the already-loaded ink and undo state.
@@ -93,7 +102,7 @@
             return;
           }
           const layers = state.layers.map((position,i) => ({...lastState.layers[i], ...position}));
-          lastState = {...lastState, layers, scroll:state.scroll, referenceWidthRatio:state.referenceWidthRatio, revision:state.revision};
+          lastState = {...lastState, layers, viewport:state.viewport, scroll:state.scroll, referenceWidthRatio:state.referenceWidthRatio, revision:state.revision};
           lastScrollTime = performance.now();
         } else lastState = state;
         revision = state.revision;
@@ -129,6 +138,12 @@
   const requestIDs = new WeakMap();
   let started = false;
   window.inkBridge = {
+    setViewport(next) {
+      if (next?.pageId === viewport?.pageId && next?.from === viewport?.from && next?.to === viewport?.to) return;
+      viewport = next;
+      revision = null; // Each new camera range needs a fresh, acknowledged layer set.
+      if (started && !closed) wake();
+    },
     async fetchPdfPage(attachment, page, signal) {
       if (desktop || closed) throw new Error('请重新配对');
       const query = new URLSearchParams({attachment, page});
