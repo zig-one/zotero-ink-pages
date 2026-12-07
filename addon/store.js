@@ -44,9 +44,10 @@ function ownSequence(page) {
 // The filesystem adapter writes a complete page atomically. Mutations are serialized
 // through the write acknowledgment so simultaneous devices cannot overwrite one another.
 var InkStore = class {
-  constructor(files, canvasLayers) {
+  constructor(files, canvasLayers, focusPage) {
     this.files = files;
     this.canvasLayers = canvasLayers;
+    this.focusPage = focusPage;
     this.clientViews = new Map();
     this.tail = Promise.resolve();
     this.cache = new Map();
@@ -65,7 +66,8 @@ var InkStore = class {
     const scroll = context?.scroll;
     const metadataChanged = pageId !== (old?.pageId ?? null) || context?.locked !== old?.locked
       || context?.title !== old?.title || context?.pageLabel !== old?.pageLabel
-      || context?.pageCount !== old?.pageCount;
+      || context?.pageCount !== old?.pageCount || context?.paperBaseWidth !== old?.paperBaseWidth
+      || context?.stackForWeb !== old?.stackForWeb;
     const moved = scroll?.top !== old?.scroll?.top || scroll?.pageWidth !== old?.scroll?.pageWidth
       || scroll?.paneWidth !== old?.scroll?.paneWidth || scroll?.paneHeight !== old?.scroll?.paneHeight
       || JSON.stringify(context?.layers) !== JSON.stringify(old?.layers);
@@ -170,12 +172,21 @@ var InkStore = class {
     return this.boundsByDocument.get(prefix).values();
   }
 
-  async state(actor, since, requestedView) {
+  async state(actor, since, requestedView, focus) {
     await this.tail;
-    const context = this.active;
-    const version = this.contextVersion;
+    let context = this.active;
+    let version = String(this.contextVersion);
     const scrollVersion = this.scrollVersion;
     if (!context) return {pageId:null, revision:String(version), layers:[], strokes:[], canUndo:false, canRedo:false};
+    const browse = !!focus && !context.locked && focus.attachment === context.libraryID + '.' + context.attachmentKey
+      && Number.isSafeInteger(focus.pageIndex) && focus.pageIndex >= 0 && focus.pageIndex < context.pageCount;
+    if (actor !== 'desktop' && (browse || context.stackForWeb)) {
+      const focused = this.focusPage?.(context, browse ? focus.pageIndex : context.pageIndex, browse);
+      if (focused) {
+        context = focused;
+        version += (browse ? '-p' : '-c') + focused.pageIndex;
+      }
+    }
     let viewport = null;
     let viewVersion = 0;
     let source = context.layers;
@@ -230,7 +241,8 @@ var InkStore = class {
     const current = layers.find(layer => layer.pageId === context.pageId);
     const state = {...current, layers, inkRevision, revision, viewport};
     if (partial) return {...state, viewportOnly:true};
-    return {...state, title:context.title, locked:context.locked, pageCount:context.pageCount};
+    return {...state, title:context.title, locked:context.locked, pageCount:context.pageCount,
+      paperBaseWidth:context.paperBaseWidth, independent:!!context.independent};
   }
 
   async pages(library, key) {

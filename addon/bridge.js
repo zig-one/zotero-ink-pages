@@ -272,7 +272,14 @@ var InkBridge = class InkBridge {
           this.fail(400, "画布视野范围无效");
         }
       }
-      const state = await this.getState(actor, since, viewport);
+      let focus = null;
+      if (query.has("document") || query.has("page")) {
+        const attachment = query.get("document"), index = query.get("page");
+        if (!/^\d+\.[A-Z0-9]{8}$/.test(attachment || "") || !/^\d+$/.test(index || "")
+            || !Number.isSafeInteger(Number(index))) this.fail(400, "PDF 页面无效");
+        focus = {attachment, pageIndex:Number(index)};
+      }
+      const state = await this.getState(actor, since, viewport, focus);
       if (session !== this.session) this.fail(410, "配对已关闭");
       if (!session.pages.has(actor)) session.pages.set(actor, new Set());
       if (state.pageId) session.pages.get(actor).add(state.pageId);

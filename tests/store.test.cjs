@@ -169,7 +169,8 @@ test('a client can load and edit distant paper without changing another clientâ€
   adapter.activeReader = () => nativeReader;
   adapter.pdfView = () => view;
   adapter.preferredWidth = 480;
-  const store = new InkStore(files,(context,range) => adapter.canvasLayers(context, range));
+  const store = new InkStore(files,(context,range) => adapter.canvasLayers(context, range),
+    (context,index,browse) => adapter.focusPage(context,index,browse));
   const layers = adapter.pageLayers(nativeReader,viewer,0,view,item);
   store.selectPage({...context,...layers[0], pageCount:boxes.length, layers});
   const desk = await store.state('desktop');
@@ -202,6 +203,24 @@ test('a client can load and edit distant paper without changing another clientâ€
   }
   const beyond = await store.state('tablet',null,{pageId:desk.pageId,from:1000,to:1000.75});
   assert.ok(beyond.layers.some(l => l.pageNumber===7),'The last page anchors free space beyond the PDF');
+  // The PDF and drawing surface turn together on this client only.
+  const focus = {attachment:'1.' + item.key,pageIndex:5};
+  const local = await store.state('tablet',null,null,focus);
+  assert.equal(local.independent,true);
+  assert.equal(local.pageId,farPageId);
+  assert.equal(local.scroll.top,0);
+  assert.deepEqual(ids(local),['here']);
+  assert.equal((await store.state('desktop')).pageNumber,1);
+  assert.equal((await store.state('tablet',null,null,{...focus,attachment:'2.'+item.key})).pageNumber,1);
+  assert.equal((await store.state('tablet',null,null,{...focus,pageIndex:20})).pageNumber,1);
+  // Single-page layouts may detach page DOM; the web paper keeps a vertical
+  // layout from page dimensions without navigating the desktop reader.
+  viewer.scrollMode = 3;
+  const single = await store.state('tablet',null,null,focus);
+  assert.equal(single.pageNumber,6);
+  assert.ok(single.layers.every(l => l.scroll.pageWidth===widths[l.pageNumber-1]));
+  assert.equal(viewer.currentPageNumber,1);
+  viewer.scrollMode = 0;
   // The host changed tabs before its regular context update. Stale geometry
   // requests cannot cause another attachment to leak into the current state.
   item.key = 'ZZ2CD345';

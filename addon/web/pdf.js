@@ -1,191 +1,172 @@
-// The paired web reader requests page images from the already-open Zotero PDF.
-// The editor embedded in Zotero keeps its native PDF reader.
+// Paired browsers paint authenticated page images below the editor's two ink
+// canvases. Ink and paper take their rectangles from the same camera.
 (() => {
   'use strict';
   if (location.hash === '#desktop') return;
   const el = id => document.getElementById(id);
-  const pane = el('pdf-pane'), scroll = el('pdf-scroll'), toggle = el('pdf-toggle');
-  const primary = el('pdf-current'), before = el('pdf-before'), after = el('pdf-after');
-  const message = el('pdf-message');
-  let attachment = '', state = null, index = -1, count = 0, follow = true, open = true;
-  let generation = 0, controller = new AbortController();
-  const images = new Map();
-  let layoutFrame = 0;
-  function layoutChanged() {
-    if (layoutFrame) return;
-    layoutFrame = requestAnimationFrame(() => {
-      layoutFrame = 0;
-      window.dispatchEvent(new Event('ink-pdf-layout'));
-    });
-  }
-  window.inkPdfLayout = () => {
-    if (!follow || !open || !state?.pageId || matchMedia('(max-width:640px)').matches) return null;
-    const sheetTop = el('sheet').getBoundingClientRect().top;
-    const pages = new Map();
-    for (const img of [before, primary, after]) {
-      if (img.hidden || !img.complete || !img.naturalWidth) continue;
-      const {top, width, height} = img.getBoundingClientRect();
-      pages.set(Number(img.dataset.page) - 1, {top:top-sheetTop,width,height});
-    }
-    return pages.size ? pages : null;
-  };
-  scroll.addEventListener('scroll',layoutChanged,{passive:true});
+  const sheet = el('sheet'), paper = el('pdf-paper'), toggle = el('pdf-toggle');
+  const message = el('pdf-message'), previous = el('pdf-prev'), next = el('pdf-next');
+  const follow = el('pdf-follow'), number = el('pdf-number');
+  let attachment = '', pageIndex = -1, count = 0, open = true, connected = true;
+  let wanted = [];
+  let running = 0;
+  const entries = new Map();
 
-  function buttons() {
-    el('pdf-number').textContent = index < 0 ? '' : '第 ' + (index + 1) + ' / ' + (count || '…') + ' 页';
-    el('pdf-prev').disabled = index <= 0;
-    el('pdf-next').disabled = index < 0 || index + 1 >= count;
-    el('pdf-follow').setAttribute('aria-pressed', String(follow));
-    el('pdf-independent').hidden = follow;
-    layoutChanged();
+  function dispose(entry) {
+    entry.controller?.abort();
+    entry.paper.remove();
+    entry.image.removeAttribute('src');
+    if (entry.url) URL.revokeObjectURL(entry.url);
+    entries.delete(entry.index);
   }
 
-  function align() {
-    layoutChanged();
-    if (!follow || !open || primary.hidden || !state) return;
-    const width = primary.getBoundingClientRect().width;
-    const y = Number.isFinite(state.scroll?.top) ? state.scroll.top : 0;
-    const origin = primary.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
-    scroll.scrollTop = Math.max(0, origin + y * width);
-  }
-  new ResizeObserver(align).observe(scroll);
-
-  function hideImage(img) {
-    img.removeAttribute('src');
-    delete img.dataset.page;
-    img.hidden = true;
-  }
-  function resetCache() {
-    generation++;
-    controller.abort();
-    controller = new AbortController();
-    [primary, before, after].forEach(hideImage);
-    for (const entry of images.values()) if (entry.url) URL.revokeObjectURL(entry.url);
-    images.clear();
-    count = 0;
-    index = -1;
-  }
-  async function imageFor(page) {
-    if (images.has(page)) return images.get(page).load;
-    const entry = {};
-    const signal = controller.signal;
-    entry.load = window.inkBridge.fetchPdfPage(attachment, page, signal).then(result => {
-      if (signal.aborted) throw new DOMException('切换文献', 'AbortError');
-      count = result.count;
-      entry.url = URL.createObjectURL(result.image);
-      return entry.url;
-    }).catch(error => {
-      if (images.get(page) === entry) images.delete(page);
-      throw error;
-    });
-    images.set(page, entry);
-    return entry.load;
+  function clear() {
+    wanted = [];
+    for (const entry of entries.values()) dispose(entry);
+    message.hidden = true;
   }
 
-  async function showImage(img, page, ticket) {
-    if (page < 0 || (count && page >= count)) return;
-    let url;
-    // Rapid scrolling can briefly fill the desktop renderer with requests for
-    // pages that just left the viewport. Retry only while this page is wanted.
-    for (let attempt = 0; ticket === generation; attempt++) {
-      try { url = await imageFor(page); break; }
-      catch (error) {
-        if (attempt >= 3 || ![409,429].includes(error.status)) throw error;
-        await new Promise(resolve => setTimeout(resolve, 180 * (attempt + 1)));
-      }
-    }
-    if (ticket !== generation) return;
-    img.onload = () => { if (ticket === generation) align(); };
-    img.src = url;
-    img.dataset.page = String(page + 1);
-    img.hidden = false;
+  function getEntry(index) {
+    let entry = entries.get(index);
+    if (entry) return entry;
+    const page = document.createElement('div');
+    page.className = 'pdf-sheet';
+    const image = document.createElement('img');
+    image.alt = 'PDF 第 ' + (index + 1) + ' 页';
+    image.dataset.page = String(index + 1);
+    image.draggable = false;
+    image.hidden = true;
+    page.append(image);
+    paper.append(page);
+    entry = {index, paper:page, image, lastSeen:0, controller:null, url:null, error:false};
+    entries.set(index, entry);
+    return entry;
   }
-  function trimCache() {
-    for (const [page, entry] of images) {
-      if (Math.abs(page - index) > 2 && entry.url) {
-        images.delete(page);
-        URL.revokeObjectURL(entry.url);
-      }
-    }
+
+  function showErrors() {
+    const errors = wanted.filter(entry => entry.error);
+    message.hidden = !errors.length;
+    if (errors.length) message.querySelector('span').textContent = 'PDF 第 ' + (errors[0].index + 1) + ' 页载入失败';
   }
-  async function display(page) {
-    const ticket = ++generation;
-    index = page;
-    [before, after].forEach(hideImage);
-    buttons();
-    if (page < 0 || !open) return;
-    // When crossing a page boundary the next image is normally in the cache.
-    if (!images.get(page)?.url) {
-      hideImage(primary);
-      message.textContent = '正在载入 PDF…';
-      message.hidden = false;
-    }
+
+  async function load(entry) {
+    const controller = new AbortController();
+    entry.controller = controller;
+    running++;
     try {
-      await showImage(primary, page, ticket);
-      if (ticket !== generation) return;
-      message.hidden = true;
-      buttons();
-      if (follow) {
-        await Promise.allSettled([showImage(before, page - 1, ticket), showImage(after, page + 1, ticket)]);
-      } else scroll.scrollTop = 0;
-      if (ticket === generation) { align(); trimCache(); }
-    } catch (error) {
-      if (ticket !== generation || error.name === 'AbortError') return;
-      hideImage(primary);
-      const retry = document.createElement('button');
-      retry.textContent = '重试';
-      retry.onclick = () => display(index);
-      message.replaceChildren(document.createTextNode('PDF 页面载入失败。'), retry);
-      message.hidden = false;
+      let result;
+      for (let attempt = 0; ; attempt++) {
+        if (controller.signal.aborted) return;
+        try {
+          result = await window.inkBridge.fetchPdfPage(attachment, entry.index, controller.signal);
+          break;
+        } catch (error) {
+          if (attempt >= 3 || ![409,429].includes(error.status)) throw error;
+          await new Promise(resolve => setTimeout(resolve, 180 * (attempt + 1)));
+        }
+      }
+      if (controller.signal.aborted || entries.get(entry.index) !== entry) return;
+      entry.url = URL.createObjectURL(result.image);
+      entry.image.src = entry.url;
+      await entry.image.decode();
+      if (!controller.signal.aborted) entry.image.hidden = false;
+    } catch {
+      if (!controller.signal.aborted) {
+        entry.error = true;
+        if (entry.url) URL.revokeObjectURL(entry.url);
+        entry.url = null;
+        entry.image.removeAttribute('src');
+      }
+    } finally {
+      entry.controller = null;
+      running--;
+      showErrors();
+      pump();
     }
   }
 
-  function update(next) {
-    state = next;
-    const active = state?.pageId || '';
-    const key = active.slice(0, active.lastIndexOf('.'));
-    if (key !== attachment) {
-      resetCache();
-      attachment = key;
-      follow = true;
+  function pump() {
+    if (!open || !connected) return;
+    for (const entry of wanted) {
+      if (running >= 2) break;
+      if (!entry.url && !entry.controller && !entry.error) load(entry);
     }
-    if (!key) {
-      message.textContent = '等待电脑打开 PDF';
-      message.hidden = false;
-      buttons();
-      return;
-    }
-    if (Number.isInteger(next.pageCount) && next.pageCount > 0) count = next.pageCount;
-    const page = follow || index < 0 ? next.pageNumber - 1 : index;
-    if (open && page !== index) display(page);
-    else align();
   }
-  el('pdf-prev').onclick = () => { follow = false; display(index - 1); };
-  el('pdf-next').onclick = () => { follow = false; display(index + 1); };
-  el('pdf-follow').onclick = () => {
-    follow = !follow;
-    if (state?.pageId) display(follow ? state.pageNumber - 1 : index);
-    else buttons();
-  };
+
+  function render(scene) {
+    const key = scene.attachment || '';
+    if (key !== attachment) {
+      clear();
+      attachment = key;
+    }
+    pageIndex = scene.pageIndex;
+    count = scene.pageCount;
+    number.textContent = key && pageIndex >= 0 ? '第 ' + (pageIndex + 1) + ' / ' + (count || '…') + ' 页' : '';
+    previous.disabled = !key || !connected || scene.locked || pageIndex <= 0;
+    next.disabled = !key || !connected || scene.locked || pageIndex < 0 || pageIndex + 1 >= count;
+    follow.disabled = !key || !connected;
+    follow.setAttribute('aria-pressed', String(!!scene.following));
+    if (!open || !connected || !key) return;
+    const w = sheet.clientWidth, h = sheet.clientHeight;
+    const visible = new Set();
+    wanted = [];
+    for (const frame of scene.frames) {
+      const {index,left,top,width,height} = frame;
+      if (!(width > 0 && height > 0) || left >= w || left + width <= 0 || top >= h || top + height <= 0) continue;
+      visible.add(index);
+      const entry = getEntry(index);
+      entry.lastSeen = performance.now();
+      const box = entry.paper;
+      box.hidden = false;
+      box.style.width = width + 'px';
+      box.style.height = height + 'px';
+      box.style.transform = 'translate(' + left + 'px,' + top + 'px)';
+      wanted.push(entry);
+    }
+    wanted.sort((a,b) => Math.abs(a.index - pageIndex) - Math.abs(b.index - pageIndex));
+
+    // Keep up to four offscreen images to make panning back across a seam cheap.
+    const hidden = [];
+    for (const entry of entries.values()) {
+      if (visible.has(entry.index)) continue;
+      entry.paper.hidden = true;
+      if (entry.url && !entry.controller) hidden.push(entry);
+      else dispose(entry);
+    }
+    hidden.sort((a,b) => b.lastSeen - a.lastSeen).slice(4).forEach(dispose);
+    showErrors();
+    pump();
+  }
+
+  function step(target) {
+    window.dispatchEvent(new CustomEvent('ink-paper-step', {detail:{pageIndex:target}}));
+  }
+  previous.onclick = () => step(pageIndex - 1);
+  next.onclick = () => step(pageIndex + 1);
+  follow.onclick = () => window.dispatchEvent(new Event('ink-paper-follow'));
   toggle.onclick = () => {
     open = !open;
-    pane.hidden = !open;
-    toggle.setAttribute('aria-expanded', String(open));
-    toggle.textContent = open ? '收起 PDF' : '显示 PDF';
-    layoutChanged();
-    if (open && state?.pageId) display(follow || index < 0 ? state.pageNumber - 1 : index);
+    if (!open) clear();
+    paper.hidden = !open;
+    toggle.setAttribute('aria-pressed', String(open));
+    toggle.textContent = open ? '隐藏 PDF' : '显示 PDF';
+    window.dispatchEvent(new Event('ink-paper-visibility'));
   };
-  window.addEventListener('ink-pages-pdf-state', event => update(event.detail));
+  message.querySelector('button').onclick = () => {
+    for (const entry of wanted) entry.error = false;
+    showErrors();
+    pump();
+  };
   window.addEventListener('ink-pages-pdf-connection', event => {
-    if (event.detail === 'closed' || event.detail === 'disconnected') {
-      resetCache();
-      attachment = '';
-      state = null;
-      buttons();
-      message.hidden = false;
-      message.textContent = '等待连接到 Zotero';
+    connected = event.detail === 'connected';
+    if (!connected) {
+      clear();
+      previous.disabled = next.disabled = follow.disabled = true;
     }
+    window.dispatchEvent(new Event('ink-paper-visibility'));
   });
-  pane.hidden = toggle.hidden = false;
-  buttons();
+  window.inkPaper = {get visible() { return open; }, render};
+  document.body.dataset.webEditor = '';
+  previous.disabled = next.disabled = follow.disabled = true;
+  el('paper-navigation').hidden = paper.hidden = toggle.hidden = false;
 })();

@@ -18,21 +18,24 @@ button svg, .doc-icon svg { width: 20px; height: 20px; stroke: currentColor; fil
 .document { display: flex; flex: 0 0 auto; align-items: center; gap: 11px; padding: 12px 16px; background: #fcfcf9; border-bottom: 1px solid var(--border); }
 .doc-icon { width: 35px; height: 38px; display: grid; place-items: center; border: 1px solid #cbd8ce; border-radius: 8px; color: var(--accent); background: #eef3ed; }
 .doc-copy { min-width: 0; }
-#workspace { display:flex; flex:1; min-width:0; min-height:0; overflow:hidden; }
-#pdf-pane { flex:0 0 50%; min-width:0; min-height:0; display:flex; flex-direction:column; background:#e8e9e4; border-right:1px solid var(--border); }
-#pdf-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; }
-#pdf-scroll img { display:block; width:100%; height:auto; margin:0 0 3px; background:white; }
-#pdf-message { padding:14px; font-size:13px; }
-.pdf-controls { display:flex; align-items:center; gap:4px; padding:4px 8px; background:#fcfcf9; border-top:1px solid var(--border); font-size:12px; }
-.pdf-controls button { min-width:33px; min-height:32px; border-radius:5px; }
-#pdf-prev, #pdf-next { font-size:20px; }
-#pdf-independent { font-size:11px; color:#586b62; }
-#pdf-follow { margin-inline-start:auto; padding-inline:8px; }
+#pdf-paper { position:absolute; inset:0; overflow:hidden; pointer-events:none; user-select:none; }
+.pdf-sheet { position:absolute; inset:0 auto auto 0; background:white; box-shadow:0 1px 6px #302b2426; outline:1px solid #c6c5bc; overflow:hidden; }
+.pdf-sheet img { display:block; width:100%; height:100%; }
+.pdf-controls { display:flex; flex-shrink:0; align-items:center; gap:2px; margin-inline-start:auto; font-size:12px; }
+.pdf-controls button, #pdf-toggle { min-height:36px; padding-inline:8px; border-radius:6px; }
+.pdf-controls button:disabled { opacity:.35; }
+#pdf-prev, #pdf-next { min-width:32px; font-size:22px; line-height:1; }
+#pdf-number { text-align:center; min-width:46px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+#pdf-follow { margin-inline-start:5px; }
 #pdf-follow[aria-pressed="true"] { color:var(--accent); background:#e7efe9; }
-#pdf-toggle { flex:none; margin-inline-start:auto; padding:7px 12px; border:1px solid var(--border); border-radius:6px; font-size:12px; }
-@media (max-width:640px) {
-  #workspace { flex-direction:column; }
-  #pdf-pane { flex-basis:42%; border-right:0; border-bottom:1px solid var(--border); }
+#pdf-toggle { flex-shrink:0; border:1px solid var(--border); font-size:12px; }
+#pdf-message { position:absolute; z-index:2; max-width:calc(100% - 20px); left:10px; bottom:65px; padding:7px 10px; color:#634b24; border:1px solid #d2b788; border-radius:7px; background:#fff7e8; font-size:12px; }
+#pdf-message button { padding:4px; margin-inline-start:6px; font-weight:650; text-decoration:underline; }
+@media (max-width:560px) {
+  body[data-web-editor] .document { display:grid; grid-template-columns:auto minmax(0,1fr) auto; column-gap:9px; row-gap:3px; padding:6px 10px; }
+  body[data-web-editor] .doc-icon { width:30px; height:32px; }
+  body[data-web-editor] #pdf-toggle { grid-column:3; grid-row:1; }
+  body[data-web-editor] .pdf-controls { grid-column:1/-1; justify-self:center; margin:0; }
 }
 h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 14px; line-height: 1.45; font-weight: 650; }
 .meta { display: flex; align-items: center; gap: 7px; font-size: 11px; color: #586b62; line-height: 1.5; }
@@ -72,6 +75,7 @@ button:not(:disabled):hover { background-color: #edf2ec; }
 #notice { position: absolute; bottom: 52px; left: 10px; right: 10px; margin: auto; width: fit-content; max-width: calc(100% - 20px); background: #fff7e8; border: 1px solid #d2b788; color: #634b24; border-radius: 8px; padding: 8px 12px; font-size: 12px; z-index: 2; }
 #retry { text-decoration: underline; font-weight: 700; margin-left: 4px; }
 @media (pointer: coarse) {
+  .pdf-controls button, #pdf-toggle { min-width:40px; min-height:40px; }
   .tools > button { height: 44px; width: clamp(31px, 10vw, 44px); }
   .zoom button { height: 38px; width: 36px; }
   .choices button { height: 39px; }

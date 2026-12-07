@@ -46,6 +46,8 @@ async function exerciseSeam() {
   const show = current => window.publish({...current, title:'Fixture', layers:[first,second], revision:++revision});
   show(first);
   await settle();
+  assert(!document.querySelector('#sheet img[src]') && document.getElementById('pdf-toggle')?.hidden,
+    'The Zotero editor should keep its native reader and ink-only sidebar');
   const before = redPixels();
   assert(before > 20, 'Fixture stroke must be visible');
   show(second);
@@ -96,7 +98,7 @@ async function exerciseSeam() {
   assert(redPixels() === before, 'Return to center should restore aligned viewport');
 }
 
-function runBrowser(t, exercise, hash) {
+function runBrowser(t, exercise, hash, windowSize = '850,720') {
   const chrome = process.env.CHROME_BIN || 'google-chrome';
   if (spawnSync(chrome, ['--version']).error?.code === 'ENOENT') {
     return t.skip('Set CHROME_BIN to a Chromium executable for the browser test');
@@ -111,7 +113,7 @@ function runBrowser(t, exercise, hash) {
         + ')().then(()=>document.body.dataset.test="pass",err=>document.body.dataset.test=String(err)))</script></body>');
     writeFileSync(path.join(temp,'index.html'),html);
     const result = spawnSync(chrome, ['--headless=new','--disable-gpu','--no-first-run',
-      '--window-size=850,720','--virtual-time-budget=6000','--dump-dom',
+      '--window-size='+windowSize,'--virtual-time-budget=6000','--dump-dom',
       '--user-data-dir='+path.join(temp,'profile'),pathToFileURL(path.join(temp,'index.html')).href + hash],
     {encoding:'utf8',timeout:20000});
     assert.equal(result.status, 0, result.error?.message || result.stderr);
@@ -125,44 +127,138 @@ test('neighboring ink survives a page switch and new strokes use the PDF page un
   runBrowser(t, exerciseSeam, '#desktop');
 });
 
-async function exercisePreview() {
-  window.inkBridge.fetchPdfPage = async () => ({
-    count:2, image:new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="400" height="1000"></svg>'],
-      {type:'image/svg+xml'})
-  });
-  const current = {pageId:'1.EXAMPLE0.0', pageNumber:1, pageCount:2, pageLabel:'1',
-    referenceWidthRatio:0.5, scroll:{top:0.2,pageWidth:1000,paneWidth:420}, height:2.5,
-    strokes:[{id:'mark',color:'#ff0000',width:12,points:[[100,800,0.5]]}]};
-  let revision=0;
-  async function check(top) {
-    current.scroll = {...current.scroll, top};
-    const state = {...current,title:'PDF alignment',layers:[current],revision:++revision};
+async function exerciseEmbeddedPaper() {
+  const assert = (ok, message) => { if (!ok) throw Error(message); };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 45));
+  const input = document.querySelector('#input');
+  const ink = document.querySelector('#ink');
+  const sheet = document.querySelector('#sheet');
+  const sheetBox = () => sheet.getBoundingClientRect();
+  const pageImage = n => sheet.querySelector('img[data-page="' + n + '"]');
+  const mark = {id:'saved-margin',color:'#ff0000',width:16,points:[[100,1440,.5]]};
+  const current = {pageId:'1.EXAMPLE0.0',pageNumber:1,pageLabel:'1',height:2.5,
+    referenceWidthRatio:.5,scroll:{top:.2,pageWidth:1000,paneWidth:420},strokes:[mark]};
+  let revision = 0;
+  function publish() {
+    const state = {...current,title:'Synthetic embedded PDF',pageCount:2,layers:[current],revision:++revision};
     window.publish(state);
-    window.dispatchEvent(new CustomEvent('ink-pages-pdf-state', {detail:state}));
-    for (let attempt = 0; attempt < 40; attempt++) {
-      await new Promise(resolve=>setTimeout(resolve,35));
-      const rect = window.inkPdfLayout()?.get(0);
-      if (!rect) continue;
-      const canvas=document.querySelector('#ink');
-      const pixels=canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data;
-      let count=0, sum=0;
-      for (let i=0;i<pixels.length;i+=4) {
-        if (pixels[i]===255 && pixels[i+1]===0 && pixels[i+3]>80) {
-          sum+=Math.floor(i/4/canvas.width); count++;
-        }
-      }
-      const expected = rect.top + rect.width * 0.5;
-      if (count && Math.abs(sum/count-expected)<1.5) return;
-    }
-    throw Error('Tablet ink does not line up with its paragraph at scroll ' + top);
+    window.dispatchEvent(new CustomEvent('ink-pages-pdf-state',{detail:state}));
   }
-  await check(0.2);
-  await check(0.3);
+  window.inkBridge.fetchPdfPage = async () => {
+    // A paragraph line at 0.9 page widths down, level with the saved dot.
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="1000">' +
+      '<rect width="400" height="1000" fill="white"/><rect x="20" y="359" width="360" height="3" fill="navy"/></svg>';
+    return {count:2,image:new Blob([svg],{type:'image/svg+xml'})};
+  };
+  function paintedDot() {
+    const {data} = ink.getContext('2d').getImageData(0,0,ink.width,ink.height);
+    let count=0, x=0, y=0;
+    for (let i=0; i<data.length; i+=4) {
+      if (data[i]===255 && data[i+1]===0 && data[i+2]===0 && data[i+3]>80) {
+        count++; x+=i/4%ink.width; y+=Math.floor(i/4/ink.width);
+      }
+    }
+    if (!count) return null;
+    const rect=sheetBox();
+    return {x:rect.left+(x/count+.5)*rect.width/ink.width,y:rect.top+(y/count+.5)*rect.height/ink.height};
+  }
+  async function aligned() {
+    for (let i=0;i<30;i++) {
+      await settle();
+      const img=pageImage(1);
+      if (!img?.complete || !img.naturalWidth) continue;
+      const rect=img.getBoundingClientRect(), dot=paintedDot();
+      if (rect.width>0 && dot && Math.abs(dot.y-(rect.top+rect.width*.9))<1.6 &&
+          Math.abs(dot.x-(rect.right+rect.width*.0625))<1.6) return rect;
+    }
+    throw Error('Raster page and existing right-margin ink did not align inside the same canvas');
+  }
+
+  window.dispatchEvent(new CustomEvent('ink-pages-pdf-connection',{detail:'connected'}));
+  publish();
+  const initial=await aligned();
+  // Exercise actual DOM hit testing, not only direct dispatch on the input canvas.
+  const penY=initial.top+initial.width*.65;
+  const startX=initial.right-initial.width*.12, endX=initial.right+initial.width*.12;
+  assert(document.elementFromPoint(startX,penY)===input && document.elementFromPoint(endX,penY)===input,
+    'Both the PDF and writing margin must accept the same gesture');
+  // Opt decorative layers into hit testing briefly to inspect the actual paint stack.
+  const img=pageImage(1);
+  img.style.pointerEvents=ink.style.pointerEvents='auto';
+  const stack=document.elementsFromPoint(startX,penY);
+  assert(stack.indexOf(ink)>=0 && stack.indexOf(img)>stack.indexOf(ink),
+    'Ink drawn on paper should paint above the PDF image');
+  img.style.pointerEvents=ink.style.pointerEvents='';
+  input.setPointerCapture=()=>{};
+  function draw(start,end,y) {
+    for (const [type,x] of [['pointerdown',start],['pointermove',(start+end)/2],['pointerup',end]]) {
+      input.dispatchEvent(new PointerEvent(type,{clientX:x,clientY:y,pointerId:7,pointerType:'pen',
+        button:0,buttons:type==='pointerup'?0:1,pressure:.6}));
+    }
+  }
+  draw(startX,endX,penY);
+  await settle();
+  const op=window.ops.at(-1);
+  assert(op?.id===current.pageId && op.op.type==='add','Stroke crossing the paper edge should save once to its PDF page');
+  const pts=op.op.stroke.points;
+  assert(pts[0][0]<0 && pts.at(-1)[0]>0 && Math.abs(pts[0][1]-1040)<2,
+    'On-paper and margin points must use the same stable page coordinates');
+  current.strokes.push(op.op.stroke);
+
+  current.scroll={...current.scroll,top:.3};
+  publish();
+  const scrolled=await aligned();
+  assert(Math.abs(scrolled.top-initial.top+initial.width*.1)<1.6,'Page image should follow host scroll with the ink');
+  input.dispatchEvent(new WheelEvent('wheel',{deltaX:29,deltaY:17}));
+  const panned=await aligned();
+  assert(Math.abs(panned.left-scrolled.left+29)<1.6 && Math.abs(panned.top-scrolled.top+17)<1.6,
+    'Pan must translate the actual PDF and ink together in both directions');
+  document.querySelector('#zoom-in').click();
+  const zoomed=await aligned();
+  assert(Math.abs(zoomed.width/panned.width-1.25)<.01,'Canvas zoom should resize the PDF image');
+  const preHide=paintedDot();
+  document.querySelector('#pdf-toggle').click(); await settle();
+  const hidden=pageImage(1);
+  assert(!hidden || !hidden.getClientRects().length,'Hiding original should remove only the PDF from the visible scene');
+  const afterHide=paintedDot();
+  assert(afterHide && Math.hypot(afterHide.x-preHide.x,afterHide.y-preHide.y)<1.6,'Toggling the paper moved or removed the ink');
+  document.querySelector('#pdf-toggle').click();
+  const restored=await aligned();
+  assert(Math.abs(restored.width-zoomed.width)<1.6,'Showing the paper should preserve the zoom');
+  document.querySelector('#center-canvas').click();
+  const centered=await aligned();
+  assert(Math.abs(centered.left-scrolled.left)<1.6 && Math.abs(centered.top-scrolled.top)<1.6,
+    'Center should restore the whole paper-and-ink camera to the host reading position');
+  let requestedFocus;
+  window.inkBridge.setFocus = value => { requestedFocus=value; };
+  document.getElementById('pdf-next').click();
+  assert(requestedFocus?.attachment==='1.EXAMPLE0' && requestedFocus.pageIndex===1,
+    'Next should request a new page for this client');
+  const count=window.ops.length;
+  draw(startX,endX,penY);
+  await settle();
+  assert(window.ops.length===count,'Page change in flight should not write onto stale geometry');
+  const second={...current,pageId:'1.EXAMPLE0.1',pageNumber:2,pageLabel:'2',strokes:[]};
+  window.publish({...second,layers:[second],pageCount:2,title:'Synthetic embedded PDF',independent:true,revision:++revision});
+  await settle();
+  assert(pageImage(2)?.naturalWidth>0 && document.getElementById('page-label').textContent.includes('2'),
+    'Navigating should switch both the actual paper and drawing owner');
+  draw(startX,endX,penY);
+  await settle();
+  assert(window.ops.at(-1)?.id===second.pageId,'Writing on an independently viewed page must use that page');
+  document.getElementById('pdf-follow').click();
+  assert(requestedFocus===null, 'Follow should request the desktop reading position');
+  publish(); await aligned();
+  window.dispatchEvent(new CustomEvent('ink-pages-pdf-connection',{detail:'closed'}));
+  await settle();
+  assert(!sheet.querySelector('img[src]'),'Closing the session should release the PDF images');
 }
 
-test('in tablet split view ink follows the actual PDF preview at its rendered width', t => {
-  runBrowser(t, exercisePreview, '');
-});
+for (const [device, size] of [['wide','850,720'],['narrow','390,820']]) {
+  test(device + ' web canvas embeds PDF and keeps ink registered while drawing, scrolling, panning and zooming', t => {
+    runBrowser(t, exerciseEmbeddedPaper, '', size);
+  });
+}
 
 async function exerciseUnboundedViewport() {
   const settle = () => new Promise(resolve => setTimeout(resolve, 80));

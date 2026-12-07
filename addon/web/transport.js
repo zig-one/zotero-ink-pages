@@ -54,6 +54,10 @@
     try {
       if (writing) headers['Content-Type'] = 'application/json';
       const query = new URLSearchParams({since:message.since || ''});
+      if (message.focus) {
+        query.set('document',message.focus.attachment);
+        query.set('page',message.focus.pageIndex);
+      }
       if (message.viewport) {
         query.set('anchor', message.viewport.pageId);
         query.set('from', message.viewport.from);
@@ -71,7 +75,7 @@
   }
 
   let revision = null, lastState, status = 'connecting', listener, onStatus;
-  let viewport = null;
+  let viewport = null, focus = null;
   let lastScrollTime = -Infinity;
   let tail = Promise.resolve();
   function enqueue(fn) {
@@ -85,15 +89,14 @@
       onStatus?.(next);
       if (!desktop) {
         window.dispatchEvent(new CustomEvent('ink-pages-pdf-connection',{detail:next}));
-        if (next === 'connected' && lastState) window.dispatchEvent(new CustomEvent('ink-pages-pdf-state',{detail:lastState}));
       }
     }
   }
   async function refresh() {
     try {
-      const wanted = viewport;
-      const state = await request({method:'state', since:revision, viewport:wanted});
-      if (wanted !== viewport) return;
+      const wanted = viewport, wantedFocus = focus;
+      const state = await request({method:'state', since:revision, viewport:wanted, focus:wantedFocus});
+      if (wanted !== viewport || wantedFocus !== focus) return;
       if (state && state.revision !== revision) {
         if (state.viewportOnly) {
           // A scroll update refers to the already-loaded ink and undo state.
@@ -104,10 +107,12 @@
           const layers = state.layers.map((position,i) => ({...lastState.layers[i], ...position}));
           lastState = {...lastState, layers, viewport:state.viewport, scroll:state.scroll, referenceWidthRatio:state.referenceWidthRatio, revision:state.revision};
           lastScrollTime = performance.now();
-        } else lastState = state;
+        } else {
+          lastState = state;
+          if (!state.independent) focus = null;
+        }
         revision = state.revision;
         listener?.(lastState);
-        if (!desktop && status === 'connected') window.dispatchEvent(new CustomEvent('ink-pages-pdf-state',{detail:lastState}));
       }
       connection('connected');
     } catch (error) {
@@ -138,6 +143,12 @@
   const requestIDs = new WeakMap();
   let started = false;
   window.inkBridge = {
+    setFocus(next) {
+      focus = next;
+      viewport = null;
+      revision = null;
+      if (started && !closed) wake();
+    },
     setViewport(next) {
       if (next?.pageId === viewport?.pageId && next?.from === viewport?.from && next?.to === viewport?.to) return;
       viewport = next;

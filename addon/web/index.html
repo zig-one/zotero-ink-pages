@@ -30,27 +30,19 @@
       <h1 id="title">手写笔记</h1>
       <div class="meta"><span id="page-label">等待打开 PDF</span><span id="lock-label" hidden>已锁定</span></div>
     </div>
-    <button id="pdf-toggle" type="button" aria-controls="pdf-pane" aria-expanded="true" hidden>收起 PDF</button>
-  </header>
-  <div id="workspace">
-  <section id="pdf-pane" aria-label="原文 PDF" hidden>
-    <div id="pdf-scroll" tabindex="0" aria-label="PDF 页面">
-      <img id="pdf-before" alt="" hidden>
-      <img id="pdf-current" alt="当前 PDF 页面" hidden>
-      <img id="pdf-after" alt="" hidden>
-      <div id="pdf-message" role="status">等待电脑打开 PDF</div>
-    </div>
-    <nav class="pdf-controls" aria-label="PDF 导航">
-      <button type="button" id="pdf-prev" aria-label="上一页">‹</button>
+    <nav id="paper-navigation" class="pdf-controls" aria-label="PDF 导航" hidden>
+      <button type="button" id="pdf-prev" aria-label="上一页" title="上一页">‹</button>
       <span id="pdf-number"></span>
-      <button type="button" id="pdf-next" aria-label="下一页">›</button>
-      <span id="pdf-independent" hidden>画布仍跟随电脑</span>
-      <button type="button" id="pdf-follow" aria-pressed="true">跟随电脑</button>
+      <button type="button" id="pdf-next" aria-label="下一页" title="下一页">›</button>
+      <button type="button" id="pdf-follow" title="回到电脑的阅读位置">跟随电脑</button>
     </nav>
-  </section>
+    <button id="pdf-toggle" type="button" aria-controls="pdf-paper" aria-pressed="true" hidden>隐藏 PDF</button>
+  </header>
   <main id="sheet" aria-label="手写画布" tabindex="0" data-tool="pen">
+    <div id="pdf-paper" aria-label="PDF 原文" hidden></div>
     <canvas id="ink" aria-hidden="true"></canvas>
     <canvas id="input" aria-label="在此写画。双指可以平移或缩放。"></canvas>
+    <div id="pdf-message" role="status" hidden><span></span><button type="button">重试</button></div>
     <div id="notice" hidden role="alert"><span></span><button type="button" id="retry" hidden>重试保存</button></div>
     <div class="tools" role="toolbar" aria-label="绘图工具">
       <button type="button" data-tool="pen" title="画笔 (P)" aria-label="画笔" aria-pressed="true"><svg><use href="#i-pen"></use></svg></button>
@@ -74,6 +66,5 @@
       <button type="button" id="zoom-in" title="放大" aria-label="放大"><svg><use href="#i-plus"></use></svg></button>
     </div>
   </main>
-  </div>
 </body>
 </html>

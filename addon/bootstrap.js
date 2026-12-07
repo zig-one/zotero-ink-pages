@@ -86,7 +86,8 @@ function startup({rootURI}) {
     Ci.nsIResProtocolHandler.ALLOW_CONTENT_ACCESS);
   const assetRoot = 'resource://ink-pages-assets/';
   const files = makeFiles();
-  const store = new InkStore(files, (context, viewport) => reader.canvasLayers(context, viewport));
+  const store = new InkStore(files, (context, viewport) => reader.canvasLayers(context, viewport),
+    (context, pageIndex, browse) => reader.focusPage(context, pageIndex, browse));
   const log = message => Zotero.debug('[Ink Pages] ' + message);
   const account = new InkAccountSync({files, store, log, host:makeAccountHost()});
   store.onLocalWrite = id => account.pageChanged(id);
@@ -97,7 +98,7 @@ function startup({rootURI}) {
       const item = active && Zotero.Items.get(active.itemID);
       return item && {attachment:item.libraryID + '.' + item.key, view:reader.pdfView(active)};
     },
-    rootURI:assetRoot, log, getState:(actor,since,viewport) => store.state(actor,since,viewport),
+    rootURI:assetRoot, log, getState:(...args) => store.state(...args),
     submit:(...args) => store.submit(...args)
   });
   const reader = new InkReader({

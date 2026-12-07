@@ -25,7 +25,8 @@
   let resolution = 1;
   let view = { x: 0, y: 0, zoom: 1 };
   const rememberedViews = new Map();
-  let previewPages = null;
+  const webPaper = window.inkPaper;
+  let focusPending = false;
   let requestedViewport = null;
 
   const history = {undo: [], redo: []};
@@ -39,32 +40,23 @@
     if (!(scroll?.pageWidth > 0 && scroll.paneWidth > 0 && Number.isFinite(scroll.top))) {
       return {x: view.x, y: view.y, scale: logicalWidth / 800 * view.zoom};
     }
+    // Margin coordinates are the existing file format: x=0 is the gutter.
+    // The PDF lives to its left, in negative x. Use one document scale for
+    // every page, including sheets with different widths, on all web devices.
     let width = scroll.pageWidth * logicalWidth / scroll.paneWidth;
-    let top = -scroll.top * width;
-    let height = layer.height * width;
-    const preview = previewPages?.get(layer.pageNumber - 1);
-    if (preview) {
-      ({width, top, height} = preview);
-    } else if (previewPages?.size) {
-      // Some ink may extend from a page beyond the PDF image strip. Project its
-      // owner origin relative to the nearest loaded image using the reader layout.
-      let nearest;
-      for (const candidate of layers()) {
-        if (!candidate.scroll || !previewPages.has(candidate.pageNumber - 1)) continue;
-        if (!nearest || Math.abs(candidate.pageNumber - layer.pageNumber) <
-            Math.abs(nearest.pageNumber - layer.pageNumber)) nearest = candidate;
-      }
-      if (nearest) {
-        const rect = previewPages.get(nearest.pageNumber - 1);
-        const ratio = rect.width / nearest.scroll.pageWidth;
-        width = scroll.pageWidth * ratio;
-        top = rect.top + (nearest.scroll.top * nearest.scroll.pageWidth - scroll.top * scroll.pageWidth) * ratio;
-        height = layer.height * width;
-      }
+    let gutter = 0;
+    if (webPaper) {
+      const reference = page.paperBaseWidth || page.scroll?.pageWidth || scroll.pageWidth;
+      const inset = Math.min(16, logicalWidth * 0.04);
+      const paperWidth = logicalWidth * (logicalWidth < 560 ? 0.74 : 0.65);
+      width = scroll.pageWidth * paperWidth / reference;
+      gutter = inset + paperWidth;
     }
+    const top = -scroll.top * width;
+    const height = layer.height * width;
     const ratio = layer.referenceWidthRatio > 0 ? layer.referenceWidthRatio : scroll.paneWidth / scroll.pageWidth;
     return {
-      x:view.x, y:view.y + top * view.zoom, scale:width * ratio * view.zoom / 800,
+      x:view.x + gutter * view.zoom, y:view.y + top * view.zoom, scale:width * ratio * view.zoom / 800,
       pageWidth:width * view.zoom, height:height * view.zoom
     };
   }
@@ -222,6 +214,17 @@
       if (dirtyBase) {
         clearLayer(base);
         const frames = frozen ? gesture.frames : layerFrames();
+        if (webPaper) {
+          const inView = view.y && !page.locked && frames.length
+            ? pageUnderPointer(frames, logicalHeight / 2).layer : page;
+          webPaper.render({
+            attachment:documentKey(page), pageIndex:inView.pageNumber - 1, pageCount:page.pageCount,
+            locked:page.locked || focusPending, following:!page.independent,
+            frames:frames.map(({layer,transform:t}) => ({
+              index:layer.pageNumber - 1, left:t.x - t.pageWidth, top:t.y, width:t.pageWidth, height:t.height
+            }))
+          });
+        }
         drawPageGuides(frames);
         for (const {layer, transform: t} of frames) {
           applyTransform(base, t);
@@ -485,7 +488,7 @@
     }
     if (gesture || pinch) return;
     const tool = e.button === 1 ? "pan" : e.button === 5 ? "erase" : activeTool;
-    if (tool !== "pan" && (!page.pageId || connection !== "connected")) return;
+    if (tool !== "pan" && (!page.pageId || focusPending || connection !== "connected")) return;
     if (tool !== "pan" && requestedViewport) {
       const t = transform();
       const y = (position[1] - t.y) / t.pageWidth;
@@ -573,6 +576,10 @@
   byId("zoom-in").onclick = () => zoomAt(view.zoom * 1.25, [logicalWidth/2, logicalHeight/2]);
   byId("zoom-out").onclick = () => zoomAt(view.zoom / 1.25, [logicalWidth/2, logicalHeight/2]);
   function centerCanvas() {
+    if (webPaper && (page.independent || focusPending)) {
+      focusPending = true;
+      window.inkBridge.setFocus(null);
+    }
     view = {x: 0, y: 0, zoom: 1};
     renderView();
   }
@@ -593,10 +600,10 @@
   function receiveState(next) {
     if (!next) return;
     const changedPage = next.pageId !== page.pageId;
+    focusPending = false;
     const previousDocument = documentKey(page);
     const nextDocument = documentKey(next);
     if (previousDocument !== nextDocument) {
-      previewPages = null;
       // Keep one pan/zoom across page boundaries in the same document.
       if (gesture?.tool === "pan") finishGesture(false);
       pinch = null;
@@ -618,10 +625,19 @@
     updateStatus();
   }
 
-  window.addEventListener("ink-pdf-layout", () => {
-    previewPages = window.inkPdfLayout?.() || null;
-    renderView();
+  window.addEventListener("ink-paper-step", e => {
+    if (!webPaper || page.locked || gesture || !page.pageId) return;
+    const index = e.detail?.pageIndex;
+    if (!Number.isInteger(index) || index < 0 || index >= page.pageCount) return;
+    focusPending = true;
+    view = {x:0, y:0, zoom:1};
+    requestedViewport = null;
+    window.inkBridge.setViewport?.(null);
+    window.inkBridge.setFocus({attachment:documentKey(page), pageIndex:index});
+    repaint(true);
   });
+  window.addEventListener("ink-paper-follow", centerCanvas);
+  window.addEventListener("ink-paper-visibility", () => repaint(true));
   new ResizeObserver(fitCanvas).observe(sheet);
   if (window.inkBridge) window.inkBridge.subscribe(receiveState, status => {
     connection = status;

@@ -186,7 +186,11 @@ var InkReader = class {
     const view = this.pdfView(reader);
     const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
     const paper = viewer?.getPageView(context.pageIndex)?.div;
-    if (!paper?.isConnected || viewer.currentPageNumber !== context.pageIndex + 1) return null;
+    if (!viewer || context.pageIndex >= viewer.pagesCount) return null;
+    if (context.virtualColumn) {
+      return this.virtualLayers(context, range, viewer, view);
+    }
+    if (!paper?.isConnected || (!context.independent && viewer.currentPageNumber !== context.pageIndex + 1)) return null;
     const rect = paper.getBoundingClientRect();
     if (!rect.width || !context.scroll || Math.abs(context.scroll.pageWidth - rect.width) > 0.5) return null;
 
@@ -202,6 +206,65 @@ var InkReader = class {
       if (!combined.has(layer.pageIndex)) combined.set(layer.pageIndex, layer);
     }
     return [...combined.values()].sort((a, b) => a.pageIndex - b.pageIndex);
+  }
+
+  // An independent web client may turn the whole sheet without moving the
+  // desktop reader. The attachment is always resolved from the current reader.
+  focusPage(context, index, independent = true) {
+    const reader = this.activeReader();
+    const item = reader && Zotero.Items.get(reader.itemID);
+    if (item?.libraryID !== context.libraryID || item?.key !== context.attachmentKey || !context.scroll) return null;
+    const view = this.pdfView(reader);
+    const viewer = view?._iframeWindow?.PDFViewerApplication?.pdfViewer;
+    if (!viewer || index < 0 || index >= viewer.pagesCount) return null;
+    const pv = viewer.getPageView(index);
+    const width = pv?.div?.getBoundingClientRect().width || pv?.viewport?.width;
+    if (!(width > 0)) return null;
+    const pageId = context.libraryID + '.' + context.attachmentKey + '.' + index;
+    const virtualColumn = !pv?.div?.isConnected || viewer.scrollMode !== 0 || viewer.spreadMode !== 0;
+    const offset = independent ? 0 : context.scroll.top;
+    const focused = {...context, independent, virtualColumn, pageIndex:index, pageId, layers:[],
+      pageLabel:String(view._getPageLabel?.(index) || index + 1),
+      scroll:{...context.scroll, top:offset, pageWidth:width}};
+    const range = {pageId, from:offset, to:offset + Math.max(1,(context.scroll.paneHeight || width) / width)};
+    focused.layers = (virtualColumn ? this.virtualLayers(focused,range,viewer,view)
+      : this.canvasLayers(focused,range)) || [];
+    const primary = focused.layers.find(layer => layer.pageIndex === index);
+    return primary ? {...focused, scroll:primary.scroll} : null;
+  }
+
+  // PDF.js can detach offscreen page nodes in single-page mode. Lay out
+  // their viewport dimensions in a column for the independently browsing client.
+  virtualLayers(context, range, viewer, view) {
+    const rows = [];
+    let y = 0;
+    for (let index = 0; index < viewer.pagesCount; index++) {
+      const size = viewer.getPageView(index)?.viewport;
+      if (!(size?.width > 0 && size.height > 0)) return null;
+      rows.push({index, y, width:size.width, height:size.height});
+      y += size.height + 4;
+    }
+    const ref = rows[context.pageIndex];
+    const top = ref.y + range.from * ref.width, bottom = ref.y + range.to * ref.width;
+    const indices = new Set([context.pageIndex]);
+    for (const row of rows) {
+      if (row.y + row.height >= top && row.y <= bottom) {
+        for (let i=Math.max(0,row.index-1); i<=Math.min(rows.length-1,row.index+1); i++) indices.add(i);
+      }
+    }
+    if (top < 0) indices.add(0);
+    if (bottom > y - 4) indices.add(rows.length - 1);
+    for (const bound of this.getInkBounds?.(context.libraryID,context.attachmentKey) || []) {
+      const row = rows[bound.pageIndex];
+      if (!row) continue;
+      const scale = (row.width * bound.referenceWidthRatio || context.scroll.paneWidth) / 800;
+      if (row.y + bound.maxY * scale >= top && row.y + bound.minY * scale <= bottom) indices.add(row.index);
+    }
+    return [...indices].sort((a,b) => a-b).map(index => {
+      const row = rows[index];
+      return {pageIndex:index, pageLabel:String(view._getPageLabel?.(index) || index+1), height:row.height/row.width,
+        scroll:{...context.scroll, top:(ref.y + context.scroll.top*ref.width-row.y)/row.width, pageWidth:row.width}};
+    });
   }
 
   pagesIntersecting(viewer, top, bottom) {
@@ -311,7 +374,9 @@ var InkReader = class {
       libraryID: item.libraryID, attachmentKey: item.key,
       pageIndex, pageLabel: String((stats?.pageIndex === pageIndex ? stats.pageLabel : view?._getPageLabel?.(pageIndex)) || pageIndex + 1),
       title: (parent || item).getDisplayTitle() || item.getField("title") || item.key,
-      locked: false, scroll: current?.scroll || null, layers, pageCount: viewer?.pagesCount || 0
+      locked: false, scroll: current?.scroll || null, layers, pageCount: viewer?.pagesCount || 0,
+      stackForWeb:!!viewer && (viewer.scrollMode !== 0 || viewer.spreadMode !== 0),
+      paperBaseWidth:viewer?.getPageView(0)?.viewport?.width || current?.scroll?.pageWidth
     };
   }
 
