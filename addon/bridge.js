@@ -1,4 +1,11 @@
 // Loaded in the Zotero plugin sandbox. The network listener exists only while paired.
+const inkPreviewTiers = [
+  {width:384, quality:0.62},
+  {width:768, quality:0.76},
+  {width:1200, quality:0.82},
+  {width:1800, quality:0.9}
+];
+
 var InkBridge = class InkBridge {
   constructor({ rootURI, getState, getCurrentPage, getPdfView, submit, log = Zotero.logError }) {
     this.rootURI = rootURI;
@@ -100,7 +107,7 @@ var InkBridge = class InkBridge {
         return { label, url, qr: this.makeQR(url) };
       });
       const session = {
-        server, token, origins, assets, pages: new Map(), previews: new Map(),
+        server, token, origins, assets, pages: new Map(), previews: new Map(), previewJobs: new Map(),
         pairing: { ...choices[0], networks: choices },
       };
       // Override every path, including the test server's built-in diagnostics.
@@ -145,6 +152,7 @@ var InkBridge = class InkBridge {
       "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'", false);
     if (!text) return;
     const bytes = typeof text === "string" ? new TextEncoder().encode(text) : text;
+    response.setHeader("Content-Length", String(bytes.byteLength), false);
     const stream = Components.classes["@mozilla.org/binaryoutputstream;1"]
       .createInstance(Components.interfaces.nsIBinaryOutputStream);
     stream.setOutputStream(response.bodyOutputStream);
@@ -162,12 +170,12 @@ var InkBridge = class InkBridge {
     return {win, pdf};
   }
 
-  async renderPage(win, pdf, index, rotation) {
+  async renderPage(win, pdf, index, rotation, {width, quality}) {
     const page = Cu.waiveXrays(await pdf.getPage(index + 1));
     const angle = (page.rotate + rotation) % 360;
     const viewport = scale => page.getViewport(Cu.cloneInto({scale, rotation:angle}, win));
     const size = viewport(1);
-    const target = viewport(Math.min(1800 / size.width, 3000 / size.height));
+    const target = viewport(Math.min(width / size.width, (width * 3000 / 1800) / size.height));
     const canvas = win.document.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
     canvas.width = Math.max(1, Math.round(target.width));
     canvas.height = Math.max(1, Math.round(target.height));
@@ -176,8 +184,10 @@ var InkBridge = class InkBridge {
       Cu.waiveXrays(options).viewport = target;
       Cu.waiveXrays(options).canvasContext = canvas.getContext("2d", {alpha:false});
       await page.render(options).promise;
-      const encoded = canvas.toDataURL("image/jpeg", 0.9);
-      return Uint8Array.from(atob(encoded.slice(encoded.indexOf(",") + 1)), c => c.charCodeAt(0));
+      const blob = await new Promise((resolve,reject) => {
+        canvas.toBlob(value => value ? resolve(value) : reject(new Error("无法编码 PDF 页图")), "image/jpeg", quality);
+      });
+      return new Uint8Array(await blob.arrayBuffer());
     } finally {
       canvas.width = canvas.height = 0;
     }
@@ -189,28 +199,39 @@ var InkBridge = class InkBridge {
     const page = query.get("page");
     const {win, pdf} = this.currentPDF(attachment);
     if (!/^[0-9]+$/.test(page || "") || Number(page) >= pdf.numPages) this.fail(404, "没有这一页");
+    const requested = query.get("width");
+    if (requested !== null && !/^[1-9]\d{0,5}$/.test(requested)) this.fail(400,"页图宽度无效");
+    const tier = inkPreviewTiers.find(level => level.width >= Number(requested ?? 1800)) || inkPreviewTiers.at(-1);
     const rotation = win.PDFViewerApplication.pdfViewer.pagesRotation || 0;
     if (session.previewDocument !== pdf) {
       session.previews.clear();
+      session.previewJobs.clear();
       session.previewDocument = pdf;
     }
-    const key = page + ":" + rotation;
-    let pending = session.previews.get(key);
-    if (!pending) {
-      if ((session.rendering || 0) >= 3) this.fail(429, "正在绘制其他页面");
-      session.rendering = (session.rendering || 0) + 1;
-      pending = this.renderPage(win, pdf, Number(page), rotation).finally(() => session.rendering--);
-      session.previews.set(key, pending);
-      if (session.previews.size > 5) session.previews.delete(session.previews.keys().next().value);
-    }
-    let jpeg;
-    try { jpeg = await pending; }
-    catch (error) {
-      if (session.previews.get(key) === pending) session.previews.delete(key);
-      throw error;
+    const key = Number(page) + ":" + rotation + ":" + tier.width;
+    let jpeg = session.previews.get(key);
+    if (!jpeg) {
+      let pending = session.previewJobs.get(key);
+      if (!pending) {
+        if ((session.rendering || 0) >= 3) this.fail(429, "正在绘制其他页面");
+        session.rendering = (session.rendering || 0) + 1;
+        pending = this.renderPage(win, pdf, Number(page), rotation, tier).finally(() => {
+          session.rendering--;
+          if (session.previewJobs.get(key) === pending) session.previewJobs.delete(key);
+        });
+        session.previewJobs.set(key, pending);
+      }
+      jpeg = await pending;
     }
     if (session !== this.session) this.fail(410, "配对已关闭");
-    if (this.currentPDF(attachment).pdf !== pdf) this.fail(409, "文献已切换");
+    const active = this.currentPDF(attachment);
+    if (active.pdf !== pdf || (active.win.PDFViewerApplication.pdfViewer.pagesRotation || 0) !== rotation) {
+      this.fail(409, "PDF 视图已切换");
+    }
+    // Keep recently used resolutions hot, without evicting an in-flight render.
+    session.previews.delete(key);
+    session.previews.set(key, jpeg);
+    if (session.previews.size > 8) session.previews.delete(session.previews.keys().next().value);
     response.setHeader("X-PDF-Page-Count", String(pdf.numPages), false);
     this.reply(response, 200, "image/jpeg", jpeg);
   }

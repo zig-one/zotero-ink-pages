@@ -153,12 +153,14 @@
     setViewport(next) {
       if (next?.pageId === viewport?.pageId && next?.from === viewport?.from && next?.to === viewport?.to) return;
       viewport = next;
-      revision = null; // Each new camera range needs a fresh, acknowledged layer set.
+      // The server versions the acknowledged camera range separately from
+      // the ink. Keep the last version so a pan can return just geometry.
       if (started && !closed) wake();
     },
-    async fetchPdfPage(attachment, page, signal) {
+    async fetchPdfPage(attachment, page, signal, width) {
       if (desktop || closed) throw new Error('请重新配对');
       const query = new URLSearchParams({attachment, page});
+      if (width) query.set('width', width);
       const response = await fetch('/api/pdf-page?' + query, {
         headers:{Authorization:'Bearer ' + token, 'X-Ink-Client':actor}, cache:'no-store', signal
       });
